@@ -1,0 +1,32 @@
+#version 450
+
+// Packed QKV [tokens,3,12,32] -> scores [head,query,key]. Load each
+// 32-channel row contiguously. Skew K rows so a fixed channel across 16
+// keys does not hit one shared-memory bank on a 32-bank implementation.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(push_constant) uniform Shape { uint rows; } s;
+layout(std430, binding = 0) readonly buffer Input { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer Output { float scores[]; };
+shared float queries[8][33];
+shared float keys[16][33];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint h = gl_WorkGroupID.z;
+    uint qBase = gl_WorkGroupID.y * 8;
+    uint kBase = gl_WorkGroupID.x * 16;
+    uint c = lane % 32;
+    for (uint j = lane / 32; j < 16; j += 4) {
+        if (j < 8) {
+            queries[j][c] = qBase+j < s.rows ? qkv[(qBase+j)*1152 + h*32 + c] : 0.0;
+        }
+        keys[j][c] = kBase+j < s.rows ? qkv[(kBase+j)*1152 + 384 + h*32 + c] : 0.0;
+    }
+    barrier();
+    uint x = gl_LocalInvocationID.x, y = gl_LocalInvocationID.y;
+    uint q = qBase+y, k = kBase+x;
+    if (q >= s.rows || k >= s.rows) return;
+    float sum = 0.0;
+    for (uint j = 0; j < 32; ++j) sum += queries[y][j] * keys[x][j];
+    scores[(h*s.rows + q)*s.rows + k] = sum * inversesqrt(32.0);
+}

@@ -11,6 +11,10 @@ type instance struct {
 	vkEnumeratePhysicalDevices               uintptr
 	vkGetPhysicalDeviceProperties            uintptr
 	vkGetPhysicalDeviceQueueFamilyProperties uintptr
+	vkGetPhysicalDeviceMemoryProperties      uintptr
+	vkCreateDevice                           uintptr
+	vkDestroyDevice                          uintptr
+	vkGetDeviceProcAddr                      uintptr
 }
 
 func (vk *vulkan) bindInstance(handle instanceHandle) (*instance, error) {
@@ -23,6 +27,10 @@ func (vk *vulkan) bindInstance(handle instanceHandle) (*instance, error) {
 		{"vkEnumeratePhysicalDevices", &i.vkEnumeratePhysicalDevices},
 		{"vkGetPhysicalDeviceProperties", &i.vkGetPhysicalDeviceProperties},
 		{"vkGetPhysicalDeviceQueueFamilyProperties", &i.vkGetPhysicalDeviceQueueFamilyProperties},
+		{"vkGetPhysicalDeviceMemoryProperties", &i.vkGetPhysicalDeviceMemoryProperties},
+		{"vkCreateDevice", &i.vkCreateDevice},
+		{"vkDestroyDevice", &i.vkDestroyDevice},
+		{"vkGetDeviceProcAddr", &i.vkGetDeviceProcAddr},
 	} {
 		*cmd.addr = getInstanceProcAddr(vk.vkGetInstanceProcAddr, handle, cmd.name)
 		if *cmd.addr == 0 {

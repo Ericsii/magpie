@@ -1,0 +1,133 @@
+//go:build (windows || (linux && !android && cgo)) && (amd64 || arm64)
+
+package vulkan
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"runtime"
+	"unsafe"
+)
+
+const (
+	storageBuffer = 7    // VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+	computeStage  = 0x20 // VK_SHADER_STAGE_COMPUTE_BIT
+)
+
+// A pipeline binds one storage buffer per binding of set 0, in argument
+// order. The caller keeps the buffers alive until all commands finish.
+type pipeline struct {
+	device               *device
+	handle, layout       uintptr
+	setLayout, pool, set uintptr
+}
+
+func (d *device) newPipeline(code []byte, buffers ...*buffer) (*pipeline, error) {
+	if len(code) < 20 || len(code)%4 != 0 || binary.LittleEndian.Uint32(code) != 0x07230203 {
+		return nil, errors.New("invalid SPIR-V header or length")
+	}
+	if len(buffers) == 0 {
+		return nil, errors.New("compute pipeline needs storage buffers")
+	}
+	for i, b := range buffers {
+		if b.device != d || b.handle == 0 {
+			return nil, fmt.Errorf("binding %d is not a live buffer on this device", i)
+		}
+	}
+	p := &pipeline{device: d}
+	if err := p.bindBuffers(buffers); err != nil {
+		p.close()
+		return nil, err
+	}
+	if err := p.compile(code); err != nil {
+		p.close()
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *pipeline) bindBuffers(buffers []*buffer) error {
+	d := p.device
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	n := uint32(len(buffers))
+	bindings := make([]descriptorBinding, n)
+	for i := range bindings {
+		bindings[i] = descriptorBinding{binding: uint32(i), kind: storageBuffer, count: 1, stages: computeStage}
+	}
+	pins.Pin(&bindings[0])
+	ci := descriptorLayoutCreateInfo{sType: 32, count: n, bindings: &bindings[0]}
+	if err := d.create(d.vkCreateDescriptorSetLayout, "vkCreateDescriptorSetLayout", unsafe.Pointer(&ci), &p.setLayout); err != nil {
+		return err
+	}
+	layout := p.setLayout
+	pins.Pin(&layout)
+	r := pushConstantRange{stages: computeStage, size: uint32(unsafe.Sizeof(dimensions{}))}
+	pins.Pin(&r)
+	li := pipelineLayoutCreateInfo{sType: 30, count: 1, layouts: &layout, pushCount: 1, pushRanges: &r}
+	if err := d.create(d.vkCreatePipelineLayout, "vkCreatePipelineLayout", unsafe.Pointer(&li), &p.layout); err != nil {
+		return err
+	}
+	size := descriptorPoolSize{kind: storageBuffer, count: n}
+	pins.Pin(&size)
+	pi := descriptorPoolCreateInfo{sType: 33, maxSets: 1, count: 1, sizes: &size}
+	if err := d.create(d.vkCreateDescriptorPool, "vkCreateDescriptorPool", unsafe.Pointer(&pi), &p.pool); err != nil {
+		return err
+	}
+	ai := descriptorSetAllocateInfo{sType: 34, pool: p.pool, count: 1, layouts: &layout}
+	var set uintptr
+	if r := allocateSet(d.vkAllocateDescriptorSets, d.handle, &ai, &set); r != 0 {
+		return resultError("vkAllocateDescriptorSets", r)
+	}
+	p.set = set
+	infos := make([]descriptorBufferInfo, n)
+	pins.Pin(&infos[0])
+	writes := make([]writeDescriptorSet, n)
+	for i, b := range buffers {
+		infos[i] = descriptorBufferInfo{buffer: b.handle, size: uint64(len(b.data)) * 4}
+		writes[i] = writeDescriptorSet{sType: 35, set: set, binding: uint32(i), count: 1, kind: storageBuffer, buffers: &infos[i]}
+	}
+	updateSets(d.vkUpdateDescriptorSets, d.handle, n, &writes[0])
+	return nil
+}
+
+func (p *pipeline) compile(code []byte) error {
+	d := p.device
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	// A byte slice need not meet VkShaderModuleCreateInfo's word alignment.
+	if uintptr(unsafe.Pointer(&code[0]))%4 != 0 {
+		aligned := make([]byte, len(code))
+		copy(aligned, code)
+		code = aligned
+	}
+	pins.Pin(&code[0])
+	ci := shaderModuleCreateInfo{sType: 16, size: uintptr(len(code)), code: (*uint32)(unsafe.Pointer(&code[0]))}
+	var module uintptr
+	if err := d.create(d.vkCreateShaderModule, "vkCreateShaderModule", unsafe.Pointer(&ci), &module); err != nil {
+		return err
+	}
+	defer d.destroy(d.vkDestroyShaderModule, module)
+	entry := [...]byte{'m', 'a', 'i', 'n', 0}
+	pins.Pin(&entry[0])
+	info := computePipelineCreateInfo{
+		sType: 29, layout: p.layout, baseIndex: -1,
+		stage: shaderStageInfo{sType: 18, stage: computeStage, module: module, name: &entry[0]},
+	}
+	var handle uintptr
+	if r := createPipeline(d.vkCreateComputePipelines, d.handle, &info, &handle); r != 0 {
+		return resultError("vkCreateComputePipelines", r)
+	}
+	p.handle = handle
+	return nil
+}
+
+func (p *pipeline) close() {
+	d := p.device
+	d.destroy(d.vkDestroyPipeline, p.handle)
+	d.destroy(d.vkDestroyDescriptorPool, p.pool) // frees the descriptor set
+	d.destroy(d.vkDestroyPipelineLayout, p.layout)
+	d.destroy(d.vkDestroyDescriptorSetLayout, p.setLayout)
+	p.handle, p.layout, p.pool, p.setLayout, p.set = 0, 0, 0, 0, 0
+}

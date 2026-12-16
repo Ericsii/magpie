@@ -1,0 +1,42 @@
+#version 450
+
+// The linear projection already includes its bias. Fuse the residual and
+// affine transform into an in-place normalization of each 384-wide row.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Projection { float x[]; };
+layout(std430, binding = 1) readonly buffer Residual { float residual[]; };
+layout(std430, binding = 2) readonly buffer Gamma { float scale[]; };
+layout(std430, binding = 3) readonly buffer Beta { float bias[]; };
+shared float scratch[128];
+
+float reduceSum(float value) {
+    uint lane = gl_LocalInvocationID.x;
+    scratch[lane] = value;
+    barrier();
+    for (uint step = 64; step > 0; step >>= 1) {
+        if (lane < step) scratch[lane] += scratch[lane+step];
+        barrier();
+    }
+    float sum = scratch[0];
+    barrier(); // All lanes must read before the next reduction reuses scratch.
+    return sum;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 384;
+    // Shift before summing so even constant, non-zero rows have zero variance.
+    float offset = x[base] + residual[base];
+    vec3 v;
+    for (uint j = 0; j < 3; ++j) {
+        uint i = base + lane + j*128;
+        v[j] = (x[i] + residual[i]) - offset;
+    }
+    v -= reduceSum(v.x + v.y + v.z) / 384.0;
+    float variance = reduceSum(dot(v, v)) / 384.0;
+    v *= inversesqrt(variance + 1e-12);
+    for (uint j = 0; j < 3; ++j) {
+        uint c = lane + j*128;
+        x[base+c] = v[j] * scale[c] + bias[c];
+    }
+}

@@ -5,8 +5,8 @@ package vulkan
 type instanceHandle uintptr
 type physicalDevice uintptr
 
-// 64-bit layouts from vulkan_core.h. The driver writes all of
-// VkPhysicalDeviceProperties, including the limits the probe doesn't read.
+// 64-bit layouts from vulkan_core.h. The driver writes the entire
+// VkPhysicalDeviceProperties even when we only read a few fields.
 type instanceCreateInfo struct {
 	sType          uint32
 	next           uintptr
@@ -21,9 +21,17 @@ type instanceCreateInfo struct {
 type physicalDeviceProperties struct {
 	apiVersion, driverVersion, vendorID, deviceID, deviceType uint32
 	name                                                      [256]byte
-	_                                                         [16]byte   // pipelineCacheUUID
-	_                                                         [63]uint64 // VkPhysicalDeviceLimits
-	_                                                         [5]uint32  // VkPhysicalDeviceSparseProperties
+	_                                                         [16]byte // pipelineCacheUUID
+	limits                                                    physicalDeviceLimits
+	_                                                         [5]uint32 // VkPhysicalDeviceSparseProperties
+}
+
+// Only expose the limits used by the compute path, retaining the 64-bit
+// alignment and size of the remaining Vulkan 1.0 fields.
+type physicalDeviceLimits struct {
+	_                     [7]uint32
+	maxStorageBufferRange uint32
+	_                     [59]uint64
 }
 
 type queueFamilyProperties struct {

@@ -1,0 +1,43 @@
+#version 450
+
+// One row per group. Keep up to 512 exponentials in registers and use
+// contiguous lanes for both reductions. No subgroup width is assumed.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Shape { uint rows; } s;
+layout(std430, binding = 0) buffer Scores { float values[]; };
+shared float scratch[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = (gl_WorkGroupID.y*s.rows + gl_WorkGroupID.x)*s.rows;
+    float mx = -3.402823466e38;
+    for (uint j = lane; j < s.rows; j += 128) mx = max(mx, values[base+j]);
+    scratch[lane] = mx;
+    barrier();
+    for (uint step = 64; step > 0; step >>= 1) {
+        if (lane < step) scratch[lane] = max(scratch[lane], scratch[lane+step]);
+        barrier();
+    }
+    mx = scratch[0];
+    barrier();
+    float sum = 0.0;
+    float ex[4];
+    for (uint k = 0; k < 4; ++k) {
+        uint j = lane + k*128;
+        if (j < s.rows) {
+            ex[k] = exp(values[base+j] - mx);
+            sum += ex[k];
+        }
+    }
+    scratch[lane] = sum;
+    barrier();
+    for (uint step = 64; step > 0; step >>= 1) {
+        if (lane < step) scratch[lane] += scratch[lane+step];
+        barrier();
+    }
+    float inv = 1.0 / scratch[0];
+    for (uint k = 0; k < 4; ++k) {
+        uint j = lane + k*128;
+        if (j < s.rows) values[base+j] = ex[k] * inv;
+    }
+}

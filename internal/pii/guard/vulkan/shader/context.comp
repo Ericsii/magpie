@@ -1,0 +1,31 @@
+#version 450
+
+// Four queries share a tile of values. Consecutive lanes read contiguous
+// channels of V and broadcast the same probability within each query.
+// Keep this tile unpadded: unlike Q*K, there are no column reads here.
+layout(local_size_x = 32, local_size_y = 4) in;
+layout(push_constant) uniform Shape { uint rows; } s;
+layout(std430, binding = 0) readonly buffer Probabilities { float p[]; };
+layout(std430, binding = 1) readonly buffer Input { float qkv[]; };
+layout(std430, binding = 2) writeonly buffer Output { float ctx[]; };
+shared float values[16][32];
+shared float probs[4][16];
+
+void main() {
+    uint h = gl_WorkGroupID.y;
+    uint c = gl_LocalInvocationID.x, y = gl_LocalInvocationID.y;
+    uint q = gl_WorkGroupID.x*4 + y;
+    float sum = 0.0;
+    for (uint base = 0; base < s.rows; base += 16) {
+        if (c < 16) {
+            probs[y][c] = q < s.rows && base+c < s.rows ? p[(h*s.rows+q)*s.rows+base+c] : 0.0;
+        }
+        for (uint j = y; j < 16; j += 4) {
+            values[j][c] = base+j < s.rows ? qkv[(base+j)*1152 + 768 + h*32 + c] : 0.0;
+        }
+        barrier();
+        for (uint j = 0; j < 16; ++j) sum += probs[y][j] * values[j][c];
+        barrier();
+    }
+    if (q < s.rows) ctx[q*384 + h*32 + c] = sum;
+}
