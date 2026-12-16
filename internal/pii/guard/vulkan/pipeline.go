@@ -21,9 +21,15 @@ type pipeline struct {
 	device               *device
 	handle, layout       uintptr
 	setLayout, pool, set uintptr
+	borrowed             bool // another binding owns the shared pipeline and layouts
 }
 
 func (d *device) newPipeline(code []byte, buffers ...*buffer) (*pipeline, error) {
+	return d.bindPipeline(nil, code, buffers...)
+}
+
+// Each layer needs its own descriptor set, not another shader compilation.
+func (d *device) bindPipeline(shared *pipeline, code []byte, buffers ...*buffer) (*pipeline, error) {
 	if len(code) < 20 || len(code)%4 != 0 || binary.LittleEndian.Uint32(code) != 0x07230203 {
 		return nil, errors.New("invalid SPIR-V header or length")
 	}
@@ -36,22 +42,27 @@ func (d *device) newPipeline(code []byte, buffers ...*buffer) (*pipeline, error)
 		}
 	}
 	p := &pipeline{device: d}
-	if err := p.bindBuffers(buffers); err != nil {
+	if shared != nil {
+		p.borrowed = true
+		p.handle, p.layout, p.setLayout = shared.handle, shared.layout, shared.setLayout
+	} else if err := p.createLayouts(uint32(len(buffers))); err != nil {
+		p.close()
+		return nil, err
+	} else if err := p.compile(code); err != nil {
 		p.close()
 		return nil, err
 	}
-	if err := p.compile(code); err != nil {
+	if err := p.bindBuffers(buffers); err != nil {
 		p.close()
 		return nil, err
 	}
 	return p, nil
 }
 
-func (p *pipeline) bindBuffers(buffers []*buffer) error {
+func (p *pipeline) createLayouts(n uint32) error {
 	d := p.device
 	var pins runtime.Pinner
 	defer pins.Unpin()
-	n := uint32(len(buffers))
 	bindings := make([]descriptorBinding, n)
 	for i := range bindings {
 		bindings[i] = descriptorBinding{binding: uint32(i), kind: storageBuffer, count: 1, stages: computeStage}
@@ -66,9 +77,16 @@ func (p *pipeline) bindBuffers(buffers []*buffer) error {
 	r := pushConstantRange{stages: computeStage, size: uint32(unsafe.Sizeof(dimensions{}))}
 	pins.Pin(&r)
 	li := pipelineLayoutCreateInfo{sType: 30, count: 1, layouts: &layout, pushCount: 1, pushRanges: &r}
-	if err := d.create(d.vkCreatePipelineLayout, "vkCreatePipelineLayout", unsafe.Pointer(&li), &p.layout); err != nil {
-		return err
-	}
+	return d.create(d.vkCreatePipelineLayout, "vkCreatePipelineLayout", unsafe.Pointer(&li), &p.layout)
+}
+
+func (p *pipeline) bindBuffers(buffers []*buffer) error {
+	d := p.device
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	layout := p.setLayout
+	pins.Pin(&layout)
+	n := uint32(len(buffers))
 	size := descriptorPoolSize{kind: storageBuffer, count: n}
 	pins.Pin(&size)
 	pi := descriptorPoolCreateInfo{sType: 33, maxSets: 1, count: 1, sizes: &size}
@@ -125,9 +143,11 @@ func (p *pipeline) compile(code []byte) error {
 
 func (p *pipeline) close() {
 	d := p.device
-	d.destroy(d.vkDestroyPipeline, p.handle)
 	d.destroy(d.vkDestroyDescriptorPool, p.pool) // frees the descriptor set
-	d.destroy(d.vkDestroyPipelineLayout, p.layout)
-	d.destroy(d.vkDestroyDescriptorSetLayout, p.setLayout)
+	if !p.borrowed {
+		d.destroy(d.vkDestroyPipeline, p.handle)
+		d.destroy(d.vkDestroyPipelineLayout, p.layout)
+		d.destroy(d.vkDestroyDescriptorSetLayout, p.setLayout)
+	}
 	p.handle, p.layout, p.pool, p.setLayout, p.set = 0, 0, 0, 0, 0
 }

@@ -209,6 +209,7 @@ func TestGuardNowNamesItsBackend(t *testing.T) {
 		{"CoreML", "GPU", "", false},
 		{"CoreML", "", "", false},
 		{"Level Zero", "Intel(R) AI Boost", "", true},
+		{"Vulkan", "Compute GPU", "", false},
 		{"", "CPU", "device lost", true},
 		{"", "CPU", "prediction failed", false},
 		{"", "CPU", "", false},
@@ -226,10 +227,27 @@ func TestGuardNowNamesItsBackend(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := Of(AstrLinkGuard).Now()
-			if !st.Running || st.Via != c.via || st.Device != c.device || st.GPUError != c.err || st.NPU != c.npu || st.GPU {
+			if !st.Running || st.Via != c.via || st.Device != c.device || st.GPUError != c.err || st.NPU != c.npu || st.GPU != (c.via == "Vulkan") {
 				t.Errorf("Now = %+v", st)
 			}
 		})
+	}
+}
+
+func TestGuardNowNamesVulkanFallback(t *testing.T) {
+	guardSandbox(t)
+	fakeGuardFiles(t)
+	var reads atomic.Int32
+	reason := guard.VulkanError("VK_ERROR_DEVICE_LOST")
+	guardLoad = func(string) (spanFinder, error) {
+		return backendFinder{fakeFinder: fakeFinder{map[string]string{}, &reads}, device: "CPU", err: &reason}, nil
+	}
+	if _, err := Of(AstrLinkGuard).Find(context.Background(), []string{"hi"}); err != nil {
+		t.Fatal(err)
+	}
+	st := Of(AstrLinkGuard).Now()
+	if !st.Running || st.GPU || st.NPU || st.Device != "CPU" || st.Via != "" || st.FailedVia != "Vulkan" || st.GPUError != reason.Error() || st.Failed != "" {
+		t.Fatalf("Vulkan fallback: %+v", st)
 	}
 }
 

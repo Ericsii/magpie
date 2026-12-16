@@ -1,5 +1,5 @@
-// Package vulkan probes the system's Vulkan devices on demand. It does not
-// need a window, a Vulkan SDK or a link-time dependency on the loader.
+// Package vulkan runs AstrLink Guard's encoder and classifier through the
+// system loader on demand, without a window or a Vulkan SDK.
 package vulkan
 
 // Device describes a physical device, not a live Vulkan handle. DriverVersion

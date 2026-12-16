@@ -33,6 +33,12 @@ void main() {
         barrier();
     }
     if (col < s.cols && row < s.rows) {
+#ifdef QUANTIZED
+        // Centered integer operands; the two input scales follow their data.
+        // Apply the product once after accumulation, as in MatMulInteger.
+        precise float scale = x[s.rows*s.inner] * w[s.cols*s.inner+col];
+        sums *= scale;
+#endif
         y[row*s.cols+col] = sums.x + bias[col];
         if (row+8 < s.rows) y[(row+8)*s.cols+col] = sums.y + bias[col];
     }

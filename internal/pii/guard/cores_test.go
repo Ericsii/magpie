@@ -56,11 +56,10 @@ func TestTakeHoldsOnlyWhatIsFree(t *testing.T) {
 
 // Texts read at once, sharing the cores, find what each finds alone.
 func TestFindsAtOnceReadAsOneAtATime(t *testing.T) {
-	m, err := Load(dir(t))
+	m, err := loadCPU(dir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.ml, m.npu = nil, nil
 	texts := make([]string, 8)
 	for i := range texts {
 		var b strings.Builder
@@ -116,11 +115,10 @@ func TestParallelCarriesAPanic(t *testing.T) {
 // on the window's goroutine, and gives back the cores it held, so the
 // reads after it still get them.
 func TestFindCarriesAWindowsPanic(t *testing.T) {
-	m, err := Load(dir(t))
+	m, err := loadCPU(dir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.ml, m.npu = nil, nil
 	m.net.word = m.net.word[:hidden:hidden]
 	got := func() (r any) {
 		defer func() { r = recover() }()

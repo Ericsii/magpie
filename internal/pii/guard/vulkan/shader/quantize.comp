@@ -1,0 +1,30 @@
+#version 450
+
+// Finish the tensor-wide reduction in each workgroup so quantization needs
+// no third dispatch. Keep centered integer values in FP32 and append scale.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Shape { uint rows, inner; } s;
+layout(std430, binding=0) readonly buffer Input { float x[]; };
+layout(std430, binding=1) readonly buffer Partial { vec2 ranges[]; };
+layout(std430, binding=2) writeonly buffer Output { float q[]; };
+shared float low[128], high[128];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    low[lane] = ranges[lane].x;
+    high[lane] = ranges[lane].y;
+    barrier();
+    for (uint step=64; step>0; step>>=1) {
+        if (lane < step) {
+            low[lane] = min(low[lane], low[lane+step]);
+            high[lane] = max(high[lane], high[lane+step]);
+        }
+        barrier();
+    }
+    float scale = high[0] == low[0] ? 1.0 : (high[0] - low[0]) / 255.0;
+    float zp = roundEven(clamp(-low[0]/scale, 0.0, 255.0));
+    uint n = s.rows*s.inner;
+    for (uint j = gl_GlobalInvocationID.x; j < n; j += 128*128) {
+        q[j] = clamp(roundEven(x[j]/scale), -zp, 255.0-zp);
+    }
+    if (gl_GlobalInvocationID.x == 0) q[n] = scale;
+}

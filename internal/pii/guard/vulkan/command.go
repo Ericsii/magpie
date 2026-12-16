@@ -25,6 +25,7 @@ type dimensions struct {
 
 type grid struct {
 	pipeline *pipeline
+	shape    dispatchShape
 	x, y, z  uint32
 	dims     dimensions
 }

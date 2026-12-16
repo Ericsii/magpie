@@ -1,0 +1,28 @@
+#version 450
+
+// First reduction of DynamicQuantizeLinear. Include zero even on a tensor
+// of one sign. Ignore capacity beyond the current window.
+layout(local_size_x=128) in;
+layout(push_constant) uniform Shape { uint rows, inner; } s;
+layout(std430, binding=0) readonly buffer Input { float x[]; };
+layout(std430, binding=1) writeonly buffer Partial { vec2 ranges[]; };
+shared float low[128], high[128];
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    float lo = 0.0, hi = 0.0;
+    for (uint j = gl_GlobalInvocationID.x; j < s.rows*s.inner; j += 128*128) {
+        lo = min(lo, x[j]);
+        hi = max(hi, x[j]);
+    }
+    low[lane] = lo;
+    high[lane] = hi;
+    barrier();
+    for (uint step=64; step>0; step>>=1) {
+        if (lane < step) {
+            low[lane] = min(low[lane], low[lane+step]);
+            high[lane] = max(high[lane], high[lane+step]);
+        }
+        barrier();
+    }
+    if (lane == 0) ranges[gl_WorkGroupID.x] = vec2(low[0], high[0]);
+}

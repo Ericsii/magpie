@@ -383,18 +383,18 @@ func TestNPUThatDisagreesIsNotUsed(t *testing.T) {
 		return r
 	}
 	cpu := slices.Concat(row(0, 1, 6, -2), row(3, 4, 5, 0), row(5, 6, 1, 0.9))
-	if err := labelsAgree(slices.Clone(cpu), cpu, k); err != nil {
+	if err := labelsAgree("NPU", slices.Clone(cpu), cpu, k); err != nil {
 		t.Fatalf("the CPU's own scores: %v", err)
 	}
 	near := slices.Concat(row(0, 1, 6, -2), row(3, 4, 5, 0), row(6, 5, 1, 0.9))
-	if err := labelsAgree(near, cpu, k); err != nil {
+	if err := labelsAgree("NPU", near, cpu, k); err != nil {
 		t.Fatalf("a token the CPU can't tell apart went the other way: %v", err)
 	}
 	off := slices.Concat(row(0, 1, 6, -2), row(4, 3, 5, 0), row(5, 6, 1, 0.9))
-	if err := labelsAgree(off, cpu, k); err == nil || !strings.Contains(err.Error(), "token 1") {
+	if err := labelsAgree("NPU", off, cpu, k); err == nil || !strings.Contains(err.Error(), "token 1") {
 		t.Fatalf("a token the CPU is sure of, labelled otherwise: %v", err)
 	}
-	if err := labelsAgree(cpu[:k], cpu, k); err == nil {
+	if err := labelsAgree("NPU", cpu[:k], cpu, k); err == nil {
 		t.Fatal("fewer scores passed")
 	}
 }

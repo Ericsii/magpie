@@ -2,8 +2,8 @@
 // Apache-2.0), a token classifier for secrets and personal data in Chinese
 // and English text: its int8 ONNX model (37 MB) read by onnx.go and run
 // by bert.go on the CPU in Go, on an Apple silicon Mac by CoreML
-// (coreml.go), or on Windows or Linux with an Intel NPU by Level Zero
-// (npu.go), its tokenizer by tokenizer.go. Nothing is started.
+// (coreml.go), on an Intel NPU by Level Zero (npu.go), or on a compute
+// GPU by Vulkan (vulkan.go), its tokenizer by tokenizer.go. Nothing is started.
 package guard
 
 import (
@@ -17,6 +17,7 @@ import (
 
 	"github.com/yetone/magpie/internal/pii/guard/coreml"
 	"github.com/yetone/magpie/internal/pii/guard/levelzero"
+	"github.com/yetone/magpie/internal/pii/guard/vulkan"
 )
 
 // labels are the model's BIO tags, by output index (its labels.json).
@@ -43,8 +44,12 @@ type Model struct {
 	npu    *levelzero.Model // nil where no Intel NPU is, or it couldn't be opened
 	hasNPU bool
 	// NPUErr is why the Intel NPU isn't used, where one is present.
-	NPUErr  error
-	npuFail atomic.Pointer[string]
+	NPUErr   error
+	npuFail  atomic.Pointer[string]
+	vk       *vulkan.Model
+	vkFail   atomic.Pointer[VulkanError]
+	vkClosed atomic.Bool
+	vkCPU    atomic.Bool // the last window was short or needed CPU review
 }
 
 // HasNPU reports whether this computer has an Intel NPU the model tried to use.
@@ -53,8 +58,8 @@ func (m *Model) HasNPU() bool { return m.hasNPU }
 // Backend is what reads the model now, as Settings › Privacy names it:
 // via "CoreML" on the device its compute plan puts most of the program
 // on ("Neural Engine", "GPU" or "CPU"; "" where the plan can't be read),
-// via "Level Zero" on an Intel NPU, or bert.go on the CPU (via ""), and
-// then why not CoreML or the NPU where one is present: it
+// via "Level Zero" on an Intel NPU, "Vulkan" on a compute GPU, or
+// bert.go on the CPU (via ""), and why an available accelerator
 // couldn't be made, or its last read failed. Settings said "on the CPU"
 // while CoreML read every window (yyhhyyyyyy on Discord, 10-27).
 func (m *Model) Backend() (via, device string, err error) {
@@ -69,6 +74,12 @@ func (m *Model) Backend() (via, device string, err error) {
 			return "", "CPU", errors.New(*e)
 		}
 		return "Level Zero", m.npu.Device, nil
+	}
+	if e := m.vkFail.Load(); e != nil {
+		return "", "CPU", e
+	}
+	if m.vk != nil && !m.vkClosed.Load() && !m.vkCPU.Load() {
+		return "Vulkan", m.vk.Device, nil
 	}
 	if coreml.Available {
 		return "", "CPU", m.MLErr
@@ -107,6 +118,26 @@ const (
 
 // Load reads the model in dir.
 func Load(dir string) (*Model, error) {
+	m, err := loadCPU(dir)
+	if err != nil {
+		return nil, err
+	}
+	m.ml, m.MLErr = openCoreML(dir, m.net)
+	if m.ml == nil {
+		m.npu, m.hasNPU, m.NPUErr = openNPU(dir, m.net)
+		if m.npu != nil {
+			if err := m.npuAgrees(); err != nil {
+				m.npu.Close()
+				m.npu, m.NPUErr = nil, err
+			}
+		} else if !m.hasNPU && m.NPUErr == nil {
+			m.loadVulkan(dir)
+		}
+	}
+	return m, nil
+}
+
+func loadCPU(dir string) (*Model, error) {
 	tok, err := loadTokenizer(filepath.Join(dir, "tokenizer.json"), vocabSize)
 	if err != nil {
 		return nil, fmt.Errorf("tokenizer: %w", err)
@@ -118,21 +149,10 @@ func Load(dir string) (*Model, error) {
 	if nt.labels != len(labels) {
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
-	m := &Model{tok: tok, net: nt}
-	m.ml, m.MLErr = openCoreML(dir, nt)
-	if m.ml == nil {
-		m.npu, m.hasNPU, m.NPUErr = openNPU(dir, nt)
-		if m.npu != nil {
-			if err := m.npuAgrees(); err != nil {
-				m.npu.Close()
-				m.npu, m.NPUErr = nil, err
-			}
-		}
-	}
-	return m, nil
+	return &Model{tok: tok, net: nt}, nil
 }
 
-// Close lets go of the CoreML program or the NPU graph the model reads
+// Close lets go of the CoreML, NPU or Vulkan graph the model reads
 // on, at once and once, after a window being read on it: one read after
 // is read on the CPU. Whoever loaded the model closes it when it lets the
 // model go; nothing closes it on the garbage collector's say (#9335).
@@ -143,9 +163,13 @@ func (m *Model) Close() {
 	if m.npu != nil {
 		m.npu.Close()
 	}
+	if m.vk != nil {
+		m.vkClosed.Store(true)
+		m.vk.Close()
+	}
 }
 
-// logits are the network's scores for ids, from CoreML when it is there
+// logits are the network's scores for ids, from an accelerator when available
 // and the window is long enough to gain by it, else over procs goroutines
 // (0: as many of cores as are free, holding them while it reads).
 func (m *Model) logits(ids []int, procs int) []float32 {
@@ -171,11 +195,26 @@ func (m *Model) logits(ids []int, procs int) []float32 {
 			m.npuFail.Store(&e)
 		}
 	}
-	if procs == 0 { // CoreML's reader: a core of cores, and all that are free
+	if m.vulkanActive() && len(ids) >= vulkanMin {
+		lg, err := m.readVulkan(ids)
+		if err == nil {
+			if !vulkanUncertain(lg) {
+				m.vkCPU.Store(false)
+				return lg
+			}
+		} else if !errors.Is(err, vulkan.ErrClosed) {
+			m.failVulkan(err)
+		}
+	}
+	if procs == 0 {
 		procs = take(Cores())
 		defer give(procs)
 	}
-	return m.net.logits(ids, procs)
+	out := m.net.logits(ids, procs)
+	if m.vk != nil {
+		m.vkCPU.Store(true)
+	}
+	return out
 }
 
 // Cores is how many cores the model reads on at most: half of them, and
@@ -227,25 +266,10 @@ func (m *Model) Find(text string) []Span {
 	if n == 0 {
 		return nil
 	}
-	var starts []int
-	for start := 0; ; start = start + window - overlap {
-		starts = append(starts, start)
-		if start+window >= n {
-			break
-		}
-	}
+	starts := windowStarts(n)
 	lgs := make([][]float32, len(starts))
-	ids := func(w int) []int {
-		start := starts[w]
-		end := min(start+window, n)
-		ids := make([]int, 0, end-start+2)
-		ids = append(ids, 0)
-		for _, t := range toks[start:end] {
-			ids = append(ids, t.id)
-		}
-		return append(ids, 2)
-	}
-	if m.ml != nil || m.npu != nil {
+	ids := func(w int) []int { return tokenIDs(toks, starts[w]) }
+	if m.ml != nil || m.npu != nil || m.vulkanActive() {
 		for w := range starts {
 			lgs[w] = m.logits(ids(w), 0)
 		}
@@ -269,6 +293,31 @@ func (m *Model) Find(text string) []Span {
 		wg.Wait()
 		c.rethrow()
 	}
+	return decodeWindows(toks, starts, lgs)
+}
+
+func windowStarts(n int) []int {
+	var starts []int
+	for start := 0; start < n; start += window - overlap {
+		starts = append(starts, start)
+		if start+window >= n {
+			break
+		}
+	}
+	return starts
+}
+
+func tokenIDs(toks []token, start int) []int {
+	end := min(start+window, len(toks))
+	ids := make([]int, 1, end-start+2) // begins with <s> (0)
+	for _, t := range toks[start:end] {
+		ids = append(ids, t.id)
+	}
+	return append(ids, 2)
+}
+
+func decodeWindows(toks []token, starts []int, lgs [][]float32) []Span {
+	n := len(toks)
 	lab := make([]int, n)
 	prob := make([]float64, n)
 	margin := make([]int, n)

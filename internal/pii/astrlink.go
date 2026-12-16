@@ -12,14 +12,15 @@ import (
 
 	"github.com/yetone/magpie/internal/applog"
 	"github.com/yetone/magpie/internal/pii/guard"
+	"github.com/yetone/magpie/internal/pii/guard/vulkan"
 	"github.com/yetone/magpie/internal/redact"
 )
 
 // AstrLink Guard (QuantumNous/astrlink-guard, Apache-2.0) is the second
 // local model: a 37 MB int8 token classifier for Chinese and English,
 // run in magpie's own process by internal/pii/guard, on the CPU of every
-// system, through CoreML on a Mac, and through Level Zero on an Intel
-// NPU on Windows or Linux, with nothing native to download. Its files are fetched from
+// system, through CoreML on a Mac, Level Zero on an Intel NPU or Vulkan
+// on a compute GPU, with nothing native to download. Its files are fetched from
 // Hugging Face at the revision their sha256 were pinned at (the
 // publisher's own listing), and are loaded on the first request that
 // needs them and let go after idleAfter with none.
@@ -149,7 +150,12 @@ type npuHardware interface {
 
 // guardLoad reads the model; a var for tests.
 var guardLoad = func(dir string) (spanFinder, error) {
-	npuCrashOnce.Do(func() {
+	guardCrashOnce.Do(func() {
+		if applog.CrashedIn("pii/guard/vulkan/") || applog.CrashedIn("pii/guard/vulkan.") {
+			if err := vulkan.MarkCrashed(dir); err != nil {
+				log.Println("pii: noting that the Vulkan driver crashed:", err)
+			}
+		}
 		// the last run died in the NPU's driver: it isn't used again
 		// until another version is installed
 		if applog.CrashedIn(levelzeroFrames) {
@@ -169,7 +175,7 @@ var guardLoad = func(dir string) (spanFinder, error) {
 // Level Zero package, its functions' names and its files' paths.
 const levelzeroFrames = "pii/guard/levelzero"
 
-var npuCrashOnce sync.Once
+var guardCrashOnce sync.Once
 
 // guardTurn is held by each request the model reads, guard.Cores() of
 // them at once. They share those cores (guard.Find takes them as it reads
@@ -256,8 +262,7 @@ func guardClassifyTurn(texts []string) ([][]redact.Found, error) {
 	return out, nil
 }
 
-// closeGuard lets go of the native program a model reads on (the NPU's
-// graph, CoreML's), which nothing else does (#9335).
+// closeGuard lets go of the native resources a model reads on (#9335).
 func closeGuard(m spanFinder) {
 	if c, ok := m.(interface{ Close() }); ok {
 		c.Close()
@@ -320,7 +325,7 @@ func guardIdle() {
 }
 
 // guardUnload lets the model go, and closes it after the lock: Close
-// waits for a window being read on the NPU or CoreML, which a request
+// waits for a window being read on the accelerator, which a request
 // reading it may be doing (Stop doesn't wait for turns); that request
 // reads the rest on the CPU.
 func guardUnload() {
@@ -403,7 +408,11 @@ func (guardModel) Now() Status {
 			var err error
 			if s.Via, s.Device, err = b.Backend(); err != nil {
 				s.GPUError = err.Error()
+				if _, ok := err.(*guard.VulkanError); ok {
+					s.FailedVia = "Vulkan"
+				}
 			}
+			s.GPU = s.Via == "Vulkan"
 		}
 		if n, ok := gsrv.m.(npuHardware); ok && n.HasNPU() {
 			s.NPU = true

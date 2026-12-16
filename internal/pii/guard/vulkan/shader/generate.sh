@@ -3,15 +3,27 @@
 # Run with --check to compare the checked-in SPIR-V without rewriting it.
 set -eu
 cd "$(dirname "$0")"
+# Keep compiler-generated SPIR-V deterministic across rebuilds. The tools
+# are only needed by contributors regenerating or checking the shaders.
+case "$(glslangValidator --version | head -n 1)" in
+    *:16.2.0) ;;
+    *) echo 'glslang 16.2.0 is required to reproduce the embedded shaders' >&2; exit 1 ;;
+esac
 out=$(mktemp)
 trap 'rm -f "$out"' EXIT
-for src in *.comp; do
-    dst=${src%.comp}.spv
-    glslangValidator -V --target-env vulkan1.0 -g0 -o "$out" "$src"
+build() {
+    dst=$1
+    shift
+    glslangValidator -V --target-env vulkan1.0 -g0 -o "$out" "$@"
     spirv-val --target-env vulkan1.0 "$out"
-    case "${1:-}" in
+    case "$mode" in
         --check) cmp "$out" "$dst" ;;
         '') cp "$out" "$dst"; chmod 644 "$dst" ;;
         *) echo "usage: sh generate.sh [--check]" >&2; exit 2 ;;
     esac
+}
+mode=${1:-}
+for src in *.comp; do
+    build "${src%.comp}.spv" "$src"
 done
+build quantized.spv -DQUANTIZED=1 matmul.comp
