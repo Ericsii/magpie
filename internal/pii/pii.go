@@ -160,14 +160,13 @@ type Status struct {
 	// DeviceID is the GPU's id (Device.ID), where pf-serve says it
 	DeviceID string `json:"deviceId,omitempty"`
 	// Via is the runtime AstrLink Guard runs on: "CoreML" on a Mac (Device
-	// then the one its plan puts most of the model on, or ""), "Level Zero"
-	// on an Intel NPU or "Vulkan" on a GPU; "" for Go on the CPU.
-	Via       string `json:"via,omitempty"`
-	GPU       bool   `json:"gpu,omitempty"`
-	NPU       bool   `json:"npu,omitempty"`
-	LoadMS    int    `json:"loadMs,omitempty"`
-	GPUError  string `json:"gpuError,omitempty"`
-	FailedVia string `json:"failedVia,omitempty"` // accelerator behind GPUError when Via is empty
+	// then the one its plan puts most of the model on, or "") or "Level Zero"
+	// on an Intel NPU; "" for magpie's own Go code on the CPU
+	Via      string `json:"via,omitempty"`
+	GPU      bool   `json:"gpu,omitempty"`
+	NPU      bool   `json:"npu,omitempty"`
+	LoadMS   int    `json:"loadMs,omitempty"`
+	GPUError string `json:"gpuError,omitempty"`
 	// GPUReset says the GPU was lost to its driver resetting it
 	// (Vulkan's device lost), not to a fault of the model's; GPUAgain
 	// is when the GPU is tried again (Unix ms), while that is ahead

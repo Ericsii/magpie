@@ -234,7 +234,7 @@ func TestGuardNowNamesItsBackend(t *testing.T) {
 	}
 }
 
-func TestGuardNowNamesVulkanFallback(t *testing.T) {
+func TestGuardVulkanFallbackReportsOnlyCPU(t *testing.T) {
 	guardSandbox(t)
 	fakeGuardFiles(t)
 	var reads atomic.Int32
@@ -246,7 +246,7 @@ func TestGuardNowNamesVulkanFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	st := Of(AstrLinkGuard).Now()
-	if !st.Running || st.GPU || st.NPU || st.Device != "CPU" || st.Via != "" || st.FailedVia != "Vulkan" || st.GPUError != reason.Error() || st.Failed != "" {
+	if !st.Running || st.GPU || st.NPU || st.Device != "CPU" || st.Via != "" || st.GPUError != "" || st.Failed != "" {
 		t.Fatalf("Vulkan fallback: %+v", st)
 	}
 }

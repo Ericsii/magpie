@@ -14,8 +14,7 @@ func (m *Model) vulkanActive() bool {
 	return m.vk != nil && !m.vkClosed.Load() && m.vkFail.Load() == nil
 }
 
-// VulkanError lets the privacy status distinguish driver failures from
-// CoreML failures without interpreting a vendor's error message.
+// VulkanError is logged for diagnostics, not shown as a model failure.
 type VulkanError string
 
 func (e VulkanError) Error() string { return string(e) }
@@ -91,12 +90,25 @@ func vulkanUncertain(scores []float32) bool {
 	return false
 }
 
+// TryVulkan is called once after Load, before sharing the model. Keep the
+// existing accelerator and its diagnostics when CoreML or an NPU is present.
+func (m *Model) TryVulkan(dir string) {
+	if m.ml == nil && m.npu == nil && !m.hasNPU && m.NPUErr == nil {
+		m.loadVulkan(dir)
+	}
+}
+
 // Never send a real window to a driver until its probe agrees with bert.go.
 func (m *Model) loadVulkan(dir string) {
 	vk, err := openVulkan(dir, m.net)
 	if vk != nil {
 		m.vk = vk
-		err = m.checkAccelerator("Vulkan", m.readVulkan)
+		ids := tokenIDs(m.tok.encode(npuProbe), 0)
+		var got []float32
+		got, err = m.readVulkan(ids)
+		if err == nil {
+			err = labelsAgree(got, m.net.logits(ids, 1), m.net.labels)
+		}
 	}
 	if err != nil {
 		m.failVulkan(err)

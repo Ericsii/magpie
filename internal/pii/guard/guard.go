@@ -118,26 +118,6 @@ const (
 
 // Load reads the model in dir.
 func Load(dir string) (*Model, error) {
-	m, err := loadCPU(dir)
-	if err != nil {
-		return nil, err
-	}
-	m.ml, m.MLErr = openCoreML(dir, m.net)
-	if m.ml == nil {
-		m.npu, m.hasNPU, m.NPUErr = openNPU(dir, m.net)
-		if m.npu != nil {
-			if err := m.npuAgrees(); err != nil {
-				m.npu.Close()
-				m.npu, m.NPUErr = nil, err
-			}
-		} else if !m.hasNPU && m.NPUErr == nil {
-			m.loadVulkan(dir)
-		}
-	}
-	return m, nil
-}
-
-func loadCPU(dir string) (*Model, error) {
 	tok, err := loadTokenizer(filepath.Join(dir, "tokenizer.json"), vocabSize)
 	if err != nil {
 		return nil, fmt.Errorf("tokenizer: %w", err)
@@ -149,7 +129,18 @@ func loadCPU(dir string) (*Model, error) {
 	if nt.labels != len(labels) {
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
-	return &Model{tok: tok, net: nt}, nil
+	m := &Model{tok: tok, net: nt}
+	m.ml, m.MLErr = openCoreML(dir, nt)
+	if m.ml == nil {
+		m.npu, m.hasNPU, m.NPUErr = openNPU(dir, nt)
+		if m.npu != nil {
+			if err := m.npuAgrees(); err != nil {
+				m.npu.Close()
+				m.npu, m.NPUErr = nil, err
+			}
+		}
+	}
+	return m, nil
 }
 
 // Close lets go of the CoreML, NPU or Vulkan graph the model reads

@@ -168,6 +168,7 @@ var guardLoad = func(dir string) (spanFinder, error) {
 	if err != nil {
 		return nil, err
 	}
+	m.TryVulkan(dir)
 	return m, nil
 }
 
@@ -407,9 +408,8 @@ func (guardModel) Now() Status {
 		if b, ok := gsrv.m.(backender); ok {
 			var err error
 			if s.Via, s.Device, err = b.Backend(); err != nil {
-				s.GPUError = err.Error()
-				if _, ok := err.(*guard.VulkanError); ok {
-					s.FailedVia = "Vulkan"
+				if _, diagnostic := err.(*guard.VulkanError); !diagnostic {
+					s.GPUError = err.Error()
 				}
 			}
 			s.GPU = s.Via == "Vulkan"

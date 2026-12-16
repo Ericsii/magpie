@@ -49,6 +49,7 @@ func vulkanModel(t *testing.T) *Model {
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.TryVulkan(modelDir)
 	t.Cleanup(m.Close)
 	if m.ml != nil || m.hasNPU {
 		// Exercise Vulkan even on machines where another backend wins.
@@ -174,7 +175,7 @@ func TestVulkanWindow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := labelsAgree("Vulkan", got, want, len(labels)); err != nil {
+		if err := labelsAgree(got, want, len(labels)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,11 +204,18 @@ func TestVulkanWindowSelection(t *testing.T) {
 	}
 }
 
-func TestVulkanFailureFallsBack(t *testing.T) {
-	m, err := loadCPU(guardCopyDir(t, dir(t)))
+func vulkanCPUReference(t *testing.T, path string) *Model {
+	t.Helper()
+	m, err := Load(guardCopyDir(t, path))
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.Close()
+	return &Model{tok: m.tok, net: m.net}
+}
+
+func TestVulkanFailureFallsBack(t *testing.T) {
+	m := vulkanCPUReference(t, dir(t))
 	m.vk = &vulkan.Model{}
 	defer m.Close()
 	saved := vulkanRead
@@ -277,11 +285,8 @@ func TestVulkanMissingDriver(t *testing.T) {
 	} else if slices.ContainsFunc(devices, vulkan.Device.ComputeGPU) {
 		t.Skip("compute GPU present")
 	}
-	m, err := loadCPU(guardCopyDir(t, path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.loadVulkan(t.TempDir())
+	m := vulkanCPUReference(t, path)
+	m.TryVulkan(t.TempDir())
 	defer m.Close()
 	if m.vk != nil || m.vkFail.Load() != nil {
 		t.Fatal("absent driver should leave the CPU model available without error")
@@ -312,7 +317,7 @@ func TestVulkanRejectsBadProbe(t *testing.T) {
 	bad := &Model{net: m.net, tok: m.tok}
 	bad.loadVulkan(t.TempDir())
 	defer bad.Close()
-	if via, dev, err := bad.Backend(); bad.vk != nil || via != "" || dev != "CPU" || err == nil || !strings.Contains(err.Error(), "Vulkan labels a check") {
+	if via, dev, err := bad.Backend(); bad.vk != nil || via != "" || dev != "CPU" || err == nil || !strings.Contains(err.Error(), "labels a check") {
 		t.Fatalf("bad probe: %q %q %v", via, dev, err)
 	}
 }

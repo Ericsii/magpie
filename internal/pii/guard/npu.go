@@ -229,36 +229,30 @@ const npuProbe = "Contact 张伟 at zhang.wei@example.com or 13800138000. 地址
 // labels' probabilities within npuMargin) may go either way: float16 on the
 // NPU moves probabilities by a few hundredths.
 func (m *Model) npuAgrees() error {
-	return m.checkAccelerator("NPU", func(ids []int) ([]float32, error) {
-		return npuRead(m.npu, m.net, ids)
-	})
-}
-
-func (m *Model) checkAccelerator(backend string, read func([]int) ([]float32, error)) error {
 	ids := []int{0}
 	for _, t := range m.tok.encode(npuProbe) {
 		ids = append(ids, t.id)
 	}
 	ids = append(ids, 2)
-	got, err := read(ids)
+	got, err := npuRead(m.npu, m.net, ids)
 	if err != nil {
 		return err
 	}
-	return labelsAgree(backend, got, m.net.logits(ids, 1), m.net.labels)
+	return labelsAgree(got, m.net.logits(ids, 1), m.net.labels)
 }
 
 // labelsAgree says why not when a token's top label in got isn't its top
 // label in want, by k labels a token, unless want's top two labels are
 // within npuMargin of each other.
-func labelsAgree(backend string, got, want []float32, k int) error {
+func labelsAgree(got, want []float32, k int) error {
 	if len(got) != len(want) {
-		return fmt.Errorf("%s gave %d scores where the CPU gave %d", backend, len(got), len(want))
+		return fmt.Errorf("accelerator gave %d scores where the CPU gave %d", len(got), len(want))
 	}
 	for t := range len(want) / k {
 		g, w := got[t*k:(t+1)*k], want[t*k:(t+1)*k]
 		top, second := topTwo(w)
 		if argmax(g) != top && softmaxGap(w, top, second) >= npuMargin {
-			return fmt.Errorf("%s labels a check other than the CPU does (token %d: %s, not %s)", backend, t, labels[argmax(g)], labels[top])
+			return fmt.Errorf("accelerator labels a check other than the CPU does (token %d: %s, not %s)", t, labels[argmax(g)], labels[top])
 		}
 	}
 	return nil
