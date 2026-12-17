@@ -71,7 +71,7 @@ func testVectorAdd(t *testing.T, d *device) {
 	const groups = (n + 63) / 64
 	var buffers [4]*buffer
 	for i := range buffers {
-		b, err := d.newBuffer(n)
+		b, err := d.newBuffer(n, storageUsage, mapped)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -124,12 +124,89 @@ func TestCoherentStorageMemory(t *testing.T) {
 	m.types[1].flags = 2 // host-visible only
 	m.types[2].flags = 1 // device-local only
 	m.types[3].flags = 7 // compatible and coherent
-	if _, ok := m.coherentType(0b0110); ok {
+	if _, ok := m.memoryType(0b0110, mapped); ok {
 		t.Fatal("selected incompatible or non-coherent memory")
 	}
-	if i, ok := m.coherentType(0b1110); !ok || i != 3 {
+	if i, ok := m.memoryType(0b1110, mapped); !ok || i != 3 {
 		t.Fatalf("memory type %d, ok %v, want 3", i, ok)
 	}
+}
+
+func TestDeviceLocalStorageMemory(t *testing.T) {
+	var m memoryProperties
+	m.count = 3
+	m.types[0].flags = mapped
+	m.types[1].flags = deviceLocal | mapped
+	m.types[2].flags = deviceLocal
+	if i, ok := m.memoryType(0b111, deviceLocal); !ok || i != 2 {
+		t.Fatalf("expected private VRAM, got %d, ok %v", i, ok)
+	}
+	if i, ok := m.memoryType(0b011, deviceLocal); !ok || i != 1 {
+		t.Fatalf("expected unified memory, got %d, ok %v", i, ok)
+	}
+	if _, ok := m.memoryType(0b001, deviceLocal); ok {
+		t.Fatal("host-only memory used for device storage")
+	}
+}
+
+func TestDeviceLocalUpload(t *testing.T) {
+	withComputeGPU(t, func(t *testing.T, d *device) {
+		const n = 64
+		stage, err := d.newBuffer(2*n, transferSrc, mapped)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stage.close()
+		m := &Model{d: d}
+		defer func() {
+			for _, buf := range m.buffers {
+				buf.close()
+			}
+		}()
+		b := builder{m: m, staging: stage}
+		var weights [3]*buffer
+		for i := range weights {
+			x := make([]float32, n)
+			for j := range x {
+				x[j] = float32(i*n + j)
+			}
+			weights[i] = b.vector(x, n)
+		}
+		b.flush()
+		sum := b.scratch(n)
+		out := b.alloc(n, storageUsage, mapped)
+		if b.err != nil {
+			t.Fatal(b.err)
+		}
+		for _, buf := range m.buffers {
+			if buf != out && buf.data != nil {
+				t.Fatal("mapped device storage")
+			}
+		}
+		p, err := d.newPipeline(addShader, weights[0], weights[1], sum)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.close()
+		q, err := d.newPipeline(addShader, sum, weights[2], out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer q.close()
+		cmd, err := d.newCommand(grid{pipeline: p, x: 1, y: 1, z: 1}, grid{pipeline: q, x: 1, y: 1, z: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cmd.close()
+		if err := cmd.run(); err != nil {
+			t.Fatal(err)
+		}
+		for j, v := range out.data {
+			if want := float32(3*n + 3*j); v != want {
+				t.Fatalf("element %d: got %v, want %v", j, v, want)
+			}
+		}
+	})
 }
 
 func TestComputeLayouts(t *testing.T) {
@@ -142,6 +219,7 @@ func TestComputeLayouts(t *testing.T) {
 		{"VkPhysicalDeviceMemoryProperties", unsafe.Sizeof(memoryProperties{}), 520},
 		{"VkDeviceQueueCreateInfo", unsafe.Sizeof(deviceQueueCreateInfo{}), 40},
 		{"VkDeviceCreateInfo", unsafe.Sizeof(deviceCreateInfo{}), 72},
+		{"VkBufferCopy", unsafe.Sizeof(bufferCopy{}), 24},
 		{"VkBufferCreateInfo", unsafe.Sizeof(bufferCreateInfo{}), 56},
 		{"VkMemoryRequirements", unsafe.Sizeof(memoryRequirements{}), 24},
 		{"VkMemoryAllocateInfo", unsafe.Sizeof(memoryAllocateInfo{}), 32},

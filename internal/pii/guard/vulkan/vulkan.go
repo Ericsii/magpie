@@ -14,8 +14,32 @@ type Device struct {
 	ComputeQueue  int    // first compute queue family, or -1 if none
 }
 
+const (
+	integratedGPU = 1
+	discreteGPU   = 2
+	virtualGPU    = 3
+	CPU           = 4
+)
+
+// Try hardware in preference order, preserving loader order within a class.
+// Virtual GPUs remain visible to diagnostics but aren't auto-selected.
+func selectGPU(devices []Device, try func(int) error) (bool, error) {
+	var last error
+	for _, kind := range [...]uint32{discreteGPU, integratedGPU} {
+		for i := range devices {
+			if devices[i].Type != kind || !devices[i].ComputeGPU() {
+				continue
+			}
+			if last = try(i); last == nil {
+				return true, nil
+			}
+		}
+	}
+	return false, last
+}
+
 // ComputeGPU excludes CPU implementations such as lavapipe even though
 // they too can expose a compute queue.
 func (d Device) ComputeGPU() bool {
-	return d.ComputeQueue >= 0 && (d.Type == 1 || d.Type == 2 || d.Type == 3) // integrated, discrete, virtual
+	return d.ComputeQueue >= 0 && (d.Type != CPU)
 }

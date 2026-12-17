@@ -103,7 +103,7 @@ func (p *pipeline) bindBuffers(buffers []*buffer) error {
 	pins.Pin(&infos[0])
 	writes := make([]writeDescriptorSet, n)
 	for i, b := range buffers {
-		infos[i] = descriptorBufferInfo{buffer: b.handle, size: uint64(len(b.data)) * 4}
+		infos[i] = descriptorBufferInfo{buffer: b.handle, size: uint64(b.elements) * 4}
 		writes[i] = writeDescriptorSet{sType: 35, set: set, binding: uint32(i), count: 1, kind: storageBuffer, buffers: &infos[i]}
 	}
 	updateSets(d.vkUpdateDescriptorSets, d.handle, n, &writes[0])

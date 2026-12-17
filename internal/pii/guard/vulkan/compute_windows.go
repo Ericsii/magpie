@@ -100,6 +100,10 @@ func dispatch(fn uintptr, cmd commandHandle, x, y, z uint32) {
 	syscall.SyscallN(fn, uintptr(cmd), uintptr(x), uintptr(y), uintptr(z))
 }
 
+func copyBuffer(fn uintptr, cmd commandHandle, src, dst uintptr, region *bufferCopy) {
+	syscall.SyscallN(fn, uintptr(cmd), src, dst, 1, uintptr(unsafe.Pointer(region)))
+}
+
 func pipelineBarrier(fn uintptr, cmd commandHandle, src, dst uint32, barrier *memoryBarrier) {
 	syscall.SyscallN(fn, uintptr(cmd), uintptr(src), uintptr(dst), 0, 1, uintptr(unsafe.Pointer(barrier)), 0, 0, 0, 0)
 }

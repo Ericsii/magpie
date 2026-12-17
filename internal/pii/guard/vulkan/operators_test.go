@@ -28,7 +28,7 @@ func checkOperator(t *testing.T, d *device, op operator, output int, want []floa
 		if src != nil && len(src) != size {
 			t.Fatalf("binding %d: input length %d, want %d", i, len(src), size)
 		}
-		b, err := d.newBuffer(size)
+		b, err := d.newBuffer(size, storageUsage, mapped)
 		if err != nil {
 			t.Fatal(err)
 		}

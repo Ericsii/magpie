@@ -61,8 +61,8 @@ func (op operator) bindShared(d *device, shared *pipeline, buffers ...*buffer) (
 		return grid{}, fmt.Errorf("invalid compute shape %+v with %d bindings", op.dims, len(buffers))
 	}
 	for i, size := range op.sizes {
-		if size == 0 || len(buffers[i].data) < int(size) {
-			return grid{}, fmt.Errorf("binding %d has %d elements, need %d", i, len(buffers[i].data), size)
+		if size == 0 || buffers[i].elements < int(size) {
+			return grid{}, fmt.Errorf("binding %d has %d elements, need %d", i, buffers[i].elements, size)
 		}
 	}
 	p, err := d.bindPipeline(shared, op.code, buffers...)

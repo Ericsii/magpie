@@ -31,6 +31,10 @@ type grid struct {
 }
 
 func (d *device) newCommand(grids ...grid) (*command, error) {
+	return d.computeCommand(nil, nil, grids)
+}
+
+func (d *device) computeCommand(input, local *buffer, grids []grid) (*command, error) {
 	if len(grids) == 0 {
 		return nil, errors.New("empty Vulkan command")
 	}
@@ -43,19 +47,34 @@ func (d *device) newCommand(grids ...grid) (*command, error) {
 			return nil, fmt.Errorf("dispatch %d: invalid workgroup count %dx%dx%d", j, g.x, g.y, g.z)
 		}
 	}
+	return d.record(func(cmd commandHandle) {
+		if input != nil {
+			copyBuffer(d.vkCmdCopyBuffer, cmd, input.handle, local.handle, &bufferCopy{size: uint64(grids[0].dims.rows) * hidden * 4})
+			d.afterCopy(cmd)
+		}
+		d.dispatchGrids(cmd, grids)
+	})
+}
+
+func (d *device) afterCopy(cmd commandHandle) {
+	const transfer, compute, transferWrite, shaderRead = 0x1000, 0x800, 0x1000, 0x20
+	pipelineBarrier(d.vkCmdPipelineBarrier, cmd, transfer, compute, &memoryBarrier{sType: 46, src: transferWrite, dst: shaderRead})
+}
+
+func (d *device) record(encode func(commandHandle)) (*command, error) {
 	c := &command{device: d}
 	ci := commandPoolCreateInfo{sType: 39, family: d.family}
 	if err := d.create(d.vkCreateCommandPool, "vkCreateCommandPool", unsafe.Pointer(&ci), &c.pool); err != nil {
 		return nil, err
 	}
-	if err := c.record(grids); err != nil {
+	if err := c.record(encode); err != nil {
 		c.close()
 		return nil, err
 	}
 	return c, nil
 }
 
-func (c *command) record(grids []grid) error {
+func (c *command) record(encode func(commandHandle)) error {
 	d := c.device
 	ai := commandBufferAllocateInfo{sType: 40, pool: c.pool, count: 1}
 	var cmd commandHandle
@@ -66,6 +85,14 @@ func (c *command) record(grids []grid) error {
 	if r := beginCommand(d.vkBeginCommandBuffer, cmd, &commandBufferBeginInfo{sType: 42}); r != 0 {
 		return resultError("vkBeginCommandBuffer", r)
 	}
+	encode(cmd)
+	if r := endCommand(d.vkEndCommandBuffer, cmd); r != 0 {
+		return resultError("vkEndCommandBuffer", r)
+	}
+	return nil
+}
+
+func (d *device) dispatchGrids(cmd commandHandle, grids []grid) {
 	const (
 		computeShader = 0x800
 		host          = 0x4000
@@ -92,10 +119,6 @@ func (c *command) record(grids []grid) error {
 		}
 		pipelineBarrier(d.vkCmdPipelineBarrier, cmd, computeShader, stage, &barrier)
 	}
-	if r := endCommand(d.vkEndCommandBuffer, cmd); r != 0 {
-		return resultError("vkEndCommandBuffer", r)
-	}
-	return nil
 }
 
 func (c *command) run() error {

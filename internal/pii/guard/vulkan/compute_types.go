@@ -36,6 +36,10 @@ type memoryProperties struct {
 	}
 }
 
+type bufferCopy struct {
+	srcOffset, dstOffset, size uint64
+}
+
 type bufferCreateInfo struct {
 	sType                      uint32
 	next                       uintptr

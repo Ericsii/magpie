@@ -27,6 +27,10 @@ func probe(name string) ([]Device, error) {
 	if err != nil || len(handles) == 0 {
 		return nil, err
 	}
+	return inst.describe(handles), nil
+}
+
+func (inst *instance) describe(handles []physicalDevice) []Device {
 	devices := make([]Device, 0, len(handles))
 	for _, h := range handles {
 		p := inst.properties(h)
@@ -41,7 +45,7 @@ func probe(name string) ([]Device, error) {
 			ComputeQueue:  computeQueue(inst.queueFamilies(h)),
 		})
 	}
-	return devices, nil
+	return devices
 }
 
 func computeQueue(queues []queueFamilyProperties) int {

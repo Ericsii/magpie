@@ -3,7 +3,6 @@
 package vulkan
 
 import (
-	"bytes"
 	"fmt"
 	"slices"
 	"sync"
@@ -17,18 +16,18 @@ const (
 // Model keeps weights, scratch storage and compiled pipelines across windows.
 // Run and Close serialize access to the single set of mapped buffers.
 type Model struct {
-	Device        string
-	DriverVersion uint32
-	mu            sync.Mutex
-	vk            *vulkan
-	inst          *instance
-	d             *device
-	buffers       []*buffer
-	input, output *buffer
-	steps         []grid
-	cmd           *command
-	rows          int
-	failure       error
+	Device               string
+	DriverVersion        uint32
+	mu                   sync.Mutex
+	vk                   *vulkan
+	inst                 *instance
+	d                    *device
+	buffers              []*buffer
+	input, state, output *buffer
+	steps                []grid
+	cmd                  *command
+	rows                 int
+	failure              error
 }
 
 // Open returns nil, nil without a loader or a compute GPU. Probe and Open
@@ -53,29 +52,28 @@ func Open(dir string, w *Weights) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, pd := range devices {
-		props := m.inst.properties(pd)
-		family := computeQueue(m.inst.queueFamilies(pd))
-		if !(Device{Type: props.deviceType, ComputeQueue: family}).ComputeGPU() {
-			continue
+	infos := m.inst.describe(devices)
+	ok, err = selectGPU(infos, func(i int) error {
+		info := infos[i]
+		if err := checkDriver(dir, info.VendorID, info.DeviceID, info.DriverVersion); err != nil {
+			return err
 		}
-		if err = checkDriver(dir, props.vendorID, props.deviceID, props.driverVersion); err != nil {
-			continue
-		}
-		m.d, err = m.inst.createDevice(pd, uint32(family))
+		d, err := m.inst.createDevice(devices[i], uint32(info.ComputeQueue))
 		if err != nil {
-			continue
+			return err
 		}
-		name, _, _ := bytes.Cut(props.name[:], []byte{0})
-		m.Device = string(name)
-		m.DriverVersion = props.driverVersion
+		m.d = d
 		if err := m.build(w); err != nil {
-			return nil, err
+			m.releaseDevice()
+			return err
 		}
-		ok = true
-		return m, nil
+		m.Device, m.DriverVersion = info.Name, info.DriverVersion
+		return nil
+	})
+	if !ok {
+		return nil, err
 	}
-	return nil, err
+	return m, nil
 }
 
 // builder records the first initialization error. Everything allocated up
@@ -84,20 +82,69 @@ type builder struct {
 	m                 *Model
 	shared            map[*byte]*pipeline
 	ranges, quantized *buffer
+	staging           *buffer
+	pending           []*buffer
+	used              int
 	err               error
 }
 
-func (b *builder) alloc(n int) *buffer {
+func (b *builder) alloc(n int, usage, required uint32) *buffer {
 	if b.err != nil {
 		return nil
 	}
-	buf, err := b.m.d.newBuffer(n)
+	buf, err := b.m.d.newBuffer(n, usage, required)
 	if err != nil {
 		b.err = err
 		return nil
 	}
 	b.m.buffers = append(b.m.buffers, buf)
 	return buf
+}
+
+func (b *builder) scratch(n int) *buffer {
+	return b.alloc(n, storageUsage, deviceLocal)
+}
+
+// Pack multiple tensors directly into one reusable staging allocation.
+// flush waits for completion before we overwrite any part of it.
+func (b *builder) weight(n int) (*buffer, []float32) {
+	if b.err != nil {
+		return nil, nil
+	}
+	if b.used+n > b.staging.elements {
+		b.flush()
+	}
+	buf := b.alloc(n, storageUsage|transferDst, deviceLocal)
+	if buf == nil {
+		return nil, nil
+	}
+	start := b.used
+	b.used += n
+	b.pending = append(b.pending, buf)
+	return buf, b.staging.data[start:b.used:b.used]
+}
+
+func (b *builder) flush() {
+	if b.err != nil || b.used == 0 {
+		return
+	}
+	d := b.m.d
+	cmd, err := d.record(func(h commandHandle) {
+		var region bufferCopy
+		for _, dst := range b.pending {
+			region.size = uint64(dst.elements) * 4
+			copyBuffer(d.vkCmdCopyBuffer, h, b.staging.handle, dst.handle, &region)
+			region.srcOffset += region.size
+		}
+		d.afterCopy(h)
+	})
+	if err != nil {
+		b.err = err
+		return
+	}
+	b.err = cmd.run()
+	cmd.close()
+	b.used, b.pending = 0, b.pending[:0]
 }
 
 func (b *builder) vector(x []float32, n int) *buffer {
@@ -108,10 +155,8 @@ func (b *builder) vector(x []float32, n int) *buffer {
 		b.err = fmt.Errorf("Vulkan vector: got %d values, want %d", len(x), n)
 		return nil
 	}
-	buf := b.alloc(n)
-	if buf != nil {
-		copy(buf.data, x)
-	}
+	buf, data := b.weight(n)
+	copy(data, x)
 	return buf
 }
 
@@ -141,14 +186,14 @@ func (b *builder) project(x, out *buffer, w Matrix, k, n int) {
 	}
 	// Keep the integers centered. Store column scales after the weights
 	// to stay within Vulkan's guaranteed four storage buffers per stage.
-	weights := b.alloc(k*n + n)
+	weights, data := b.weight(k*n + n)
 	if weights == nil {
 		return
 	}
-	copy(weights.data[k*n:], w.Scale)
+	copy(data[k*n:], w.Scale)
 	for c := range w.Scale {
 		zp := w.Zero[c]
-		col := weights.data[c*k:][:k]
+		col := data[c*k:][:k]
 		for j, v := range w.Values[c*k:][:k] {
 			col[j] = float32(int32(v) - zp)
 		}
@@ -160,32 +205,42 @@ func (b *builder) project(x, out *buffer, w Matrix, k, n int) {
 
 func (m *Model) build(w *Weights) error {
 	b := builder{m: m, shared: make(map[*byte]*pipeline)}
-	b.ranges = b.alloc(256)
-	b.quantized = b.alloc(maxTokens*intermediate + 1)
-	m.input = b.alloc(maxTokens * hidden)
-	m.output = b.alloc(maxTokens * classes)
+	// The largest projection has intermediate columns, each with hidden
+	// weights and a scale. Staging is gone before the first inference.
+	staging, err := m.d.newBuffer(intermediate*(hidden+1), transferSrc, mapped)
+	if err != nil {
+		return err
+	}
+	defer staging.close()
+	b.staging = staging
+	b.ranges = b.scratch(256)
+	b.quantized = b.scratch(maxTokens*intermediate + 1)
+	m.input = b.alloc(maxTokens*hidden, transferSrc, mapped)
+	m.state = b.alloc(maxTokens*hidden, storageUsage|transferDst, deviceLocal)
+	m.output = b.alloc(maxTokens*classes, storageUsage, mapped)
 	// Both residual paths need their input until normalization. The wider
 	// workspace holds QKV, then the up projection after attention has read V.
-	wide := b.alloc(maxTokens * intermediate)
-	scores := b.alloc(heads * maxTokens * maxTokens)
-	ctx, projected := b.alloc(maxTokens*hidden), b.alloc(maxTokens*hidden)
+	wide := b.scratch(maxTokens * intermediate)
+	scores := b.scratch(heads * maxTokens * maxTokens)
+	ctx, projected := b.scratch(maxTokens*hidden), b.scratch(maxTokens*hidden)
 	for j := range w.Layers {
 		l := &w.Layers[j]
-		b.project(m.input, wide, l.QKV, hidden, 3*hidden)
+		b.project(m.state, wide, l.QKV, hidden, 3*hidden)
 		b.add(attention(maxTokens), wide, scores)
 		b.add(softmax(maxTokens), scores)
 		b.add(contextMix(maxTokens), scores, wide, ctx)
 		b.project(ctx, projected, l.Attention, hidden, hidden)
-		b.add(skipNorm(maxTokens), projected, m.input, b.vector(l.Gamma1, hidden), b.vector(l.Beta1, hidden))
+		b.add(skipNorm(maxTokens), projected, m.state, b.vector(l.Gamma1, hidden), b.vector(l.Beta1, hidden))
 		b.project(projected, wide, l.Up, hidden, intermediate)
 		b.add(gelu(maxTokens, intermediate), wide, b.vector(l.Smooth, intermediate))
-		b.project(wide, m.input, l.Down, intermediate, hidden)
-		b.add(skipNorm(maxTokens), m.input, projected, b.vector(l.Gamma2, hidden), b.vector(l.Beta2, hidden))
+		b.project(wide, m.state, l.Down, intermediate, hidden)
+		b.add(skipNorm(maxTokens), m.state, projected, b.vector(l.Gamma2, hidden), b.vector(l.Beta2, hidden))
 		if b.err != nil {
 			return fmt.Errorf("Vulkan layer %d: %w", j, b.err)
 		}
 	}
-	b.project(m.input, m.output, w.Classifier, hidden, classes)
+	b.project(m.state, m.output, w.Classifier, hidden, classes)
+	b.flush()
 	return b.err
 }
 
@@ -202,7 +257,7 @@ func (m *Model) record(n int) error {
 	for j := range m.steps {
 		m.steps[j].resize(uint32(n))
 	}
-	cmd, err := m.d.newCommand(m.steps...)
+	cmd, err := m.d.computeCommand(m.input, m.state, m.steps)
 	if err != nil {
 		return err
 	}
@@ -244,6 +299,16 @@ func (m *Model) Close() {
 	if m.vk == nil {
 		return
 	}
+	m.releaseDevice()
+	if m.inst != nil {
+		m.inst.close()
+	}
+	m.vk.close()
+	m.vk = nil
+}
+
+// Keep the instance alive while trying another physical device.
+func (m *Model) releaseDevice() {
 	if m.cmd != nil {
 		m.cmd.close()
 		m.cmd = nil
@@ -255,13 +320,9 @@ func (m *Model) Close() {
 	for _, b := range m.buffers {
 		b.close()
 	}
-	m.buffers, m.input, m.output = nil, nil, nil
+	m.buffers, m.input, m.state, m.output = nil, nil, nil, nil
 	if m.d != nil {
 		m.d.close()
+		m.d = nil
 	}
-	if m.inst != nil {
-		m.inst.close()
-	}
-	m.vk.close()
-	m.vk = nil
 }

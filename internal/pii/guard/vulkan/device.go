@@ -34,7 +34,7 @@ type deviceDispatch struct {
 	vkCreateCommandPool, vkDestroyCommandPool, vkAllocateCommandBuffers             uintptr
 	vkBeginCommandBuffer, vkEndCommandBuffer                                        uintptr
 	vkCmdBindPipeline, vkCmdBindDescriptorSets, vkCmdDispatch, vkCmdPipelineBarrier uintptr
-	vkCmdPushConstants                                                              uintptr
+	vkCmdPushConstants, vkCmdCopyBuffer                                             uintptr
 	vkQueueSubmit, vkQueueWaitIdle                                                  uintptr
 }
 
@@ -94,6 +94,7 @@ func (d *device) bind(proc uintptr) error {
 		{"vkCmdBindPipeline", &d.vkCmdBindPipeline},
 		{"vkCmdBindDescriptorSets", &d.vkCmdBindDescriptorSets},
 		{"vkCmdPushConstants", &d.vkCmdPushConstants},
+		{"vkCmdCopyBuffer", &d.vkCmdCopyBuffer},
 		{"vkCmdDispatch", &d.vkCmdDispatch},
 		{"vkCmdPipelineBarrier", &d.vkCmdPipelineBarrier},
 		{"vkQueueSubmit", &d.vkQueueSubmit},

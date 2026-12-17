@@ -63,6 +63,9 @@ static void pushConstants(uintptr_t fn, uintptr_t cmd, uintptr_t layout, uint32_
 static void dispatch(uintptr_t fn, uintptr_t cmd, uint32_t x, uint32_t y, uint32_t z) {
 	((void (*)(void *, uint32_t, uint32_t, uint32_t))fn)((void *)cmd, x, y, z);
 }
+static void copyBuffer(uintptr_t fn, uintptr_t cmd, uintptr_t src, uintptr_t dst, const void *region) {
+	((void (*)(void *, void *, void *, uint32_t, const void *))fn)((void *)cmd, (void *)src, (void *)dst, 1, region);
+}
 static void barrier(uintptr_t fn, uintptr_t cmd, uint32_t src, uint32_t dst, const void *info) {
 	((void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const void *))fn)(
 		(void *)cmd, src, dst, 0, 1, info, 0, NULL, 0, NULL);
@@ -158,6 +161,10 @@ func pushConstants(fn uintptr, cmd commandHandle, layout uintptr, dims *dimensio
 
 func dispatch(fn uintptr, cmd commandHandle, x, y, z uint32) {
 	C.dispatch(C.uintptr_t(fn), C.uintptr_t(cmd), C.uint32_t(x), C.uint32_t(y), C.uint32_t(z))
+}
+
+func copyBuffer(fn uintptr, cmd commandHandle, src, dst uintptr, region *bufferCopy) {
+	C.copyBuffer(C.uintptr_t(fn), C.uintptr_t(cmd), C.uintptr_t(src), C.uintptr_t(dst), unsafe.Pointer(region))
 }
 
 func pipelineBarrier(fn uintptr, cmd commandHandle, src, dst uint32, barrier *memoryBarrier) {
