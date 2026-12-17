@@ -17,6 +17,12 @@ static int32_t vk_create(uintptr_t fn, const void *info, void *out) {
 static void vk_destroy(uintptr_t fn, uintptr_t instance) {
 	((void (*)(void *, const void *))fn)((void *)instance, NULL);
 }
+static int32_t vk_version(uintptr_t fn, uint32_t *version) {
+	return ((int32_t (*)(uint32_t *))fn)(version);
+}
+static int32_t vk_extensions(uintptr_t fn, uintptr_t device, uint32_t *count, void *out) {
+	return ((int32_t (*)(void *, const char *, uint32_t *, void *))fn)((void *)device, NULL, count, out);
+}
 static int32_t vk_enumerate(uintptr_t fn, uintptr_t instance, uint32_t *count, void *out) {
 	return ((int32_t (*)(void *, uint32_t *, void *))fn)((void *)instance, count, out);
 }
@@ -51,6 +57,22 @@ func enumerateDevices(fn uintptr, instance instanceHandle, count *uint32, out *p
 
 func getProperties(fn uintptr, device physicalDevice, out *physicalDeviceProperties) {
 	C.vk_properties(C.uintptr_t(fn), C.uintptr_t(device), unsafe.Pointer(out))
+}
+
+func enumerateVersion(fn uintptr, version *uint32) int32 {
+	return int32(C.vk_version(C.uintptr_t(fn), (*C.uint32_t)(version)))
+}
+
+func enumerateExtensions(fn uintptr, pd physicalDevice, count *uint32, out *extensionProperty) int32 {
+	return int32(C.vk_extensions(C.uintptr_t(fn), C.uintptr_t(pd), (*C.uint32_t)(count), unsafe.Pointer(out)))
+}
+
+func enumerateMatrices(fn uintptr, pd physicalDevice, count *uint32, out *matrixProperty) int32 {
+	return int32(C.vk_enumerate(C.uintptr_t(fn), C.uintptr_t(pd), (*C.uint32_t)(count), unsafe.Pointer(out)))
+}
+
+func queryPhysicalDevice(fn uintptr, pd physicalDevice, out unsafe.Pointer) {
+	C.vk_properties(C.uintptr_t(fn), C.uintptr_t(pd), out)
 }
 
 func getQueueFamilies(fn uintptr, device physicalDevice, count *uint32, out *queueFamilyProperties) {

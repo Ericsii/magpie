@@ -59,6 +59,7 @@ func vulkanModel(t *testing.T) *Model {
 		t.Cleanup(m.Close)
 	}
 	assertVulkan(t, m)
+	t.Logf("active cooperative matrix tile (zero = generic): %+v", m.vk.Cooperative)
 	return m
 }
 
@@ -73,6 +74,29 @@ func windowIDs(m *Model, text string) []int { return tokenIDs(m.tok.encode(text)
 
 func TestVulkanMatchesGo(t *testing.T) {
 	m := vulkanModel(t)
+	checkVulkanCorpus(t, m)
+}
+
+// A generic retry must not count as a successful cooperative inference.
+func TestVulkanCooperativeMatchesGo(t *testing.T) {
+	m := vulkanModel(t)
+	if m.vk.Cooperative.M == 0 {
+		devices, err := vulkan.Probe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range devices {
+			if d.Name == m.vk.Device && d.DriverVersion == m.vk.DriverVersion && d.Cooperative.M != 0 {
+				t.Fatal("eligible GPU fell back to generic compute during initialization or accuracy check")
+			}
+		}
+		t.Skip("selected GPU has no compatible cooperative matrix tile")
+	}
+	checkVulkanCorpus(t, m)
+}
+
+func checkVulkanCorpus(t *testing.T, m *Model) {
+	t.Helper()
 	cpu := &Model{tok: m.tok, net: m.net}
 	texts := vulkanCorpus(t)
 	// A joined document exercises overlapping windows and a partial tail.

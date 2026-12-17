@@ -3,6 +3,7 @@
 package vulkan
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"sync"
@@ -18,6 +19,7 @@ type device struct {
 	queueMu         sync.Mutex // Vulkan requires external synchronization of the queue.
 	memory          memoryProperties
 	maxStorageRange uint32
+	tile            MatrixTile
 	deviceDispatch
 }
 
@@ -38,7 +40,7 @@ type deviceDispatch struct {
 	vkQueueSubmit, vkQueueWaitIdle                                                  uintptr
 }
 
-func (i *instance) createDevice(pd physicalDevice, family uint32) (*device, error) {
+func (i *instance) createDevice(pd physicalDevice, family uint32, tile MatrixTile) (*device, error) {
 	var pins runtime.Pinner
 	defer pins.Unpin()
 	priority := float32(1)
@@ -46,7 +48,11 @@ func (i *instance) createDevice(pd physicalDevice, family uint32) (*device, erro
 	q := deviceQueueCreateInfo{sType: 2, family: family, count: 1, priorities: &priority}
 	pins.Pin(&q)
 	ci := deviceCreateInfo{sType: 3, queueCount: 1, queues: &q}
-	d := &device{family: family, maxStorageRange: i.properties(pd).limits.maxStorageBufferRange}
+	props := i.properties(pd)
+	if tile.M != 0 {
+		ci.enableCooperative(&pins, min(i.apiVersion, props.apiVersion))
+	}
+	d := &device{family: family, tile: tile, maxStorageRange: props.limits.maxStorageBufferRange}
 	getMemoryProperties(i.vkGetPhysicalDeviceMemoryProperties, pd, &d.memory)
 	if r := createDevice(i.vkCreateDevice, pd, &ci, &d.handle); r != 0 {
 		return nil, resultError("vkCreateDevice", r)
@@ -110,9 +116,11 @@ func (d *device) bind(proc uintptr) error {
 
 func (d *device) close() { destroyDevice(d.vkDestroyDevice, d.handle) }
 
+var errDeviceLost = errors.New("VK_ERROR_DEVICE_LOST")
+
 func resultError(op string, r int32) error {
 	if r == -4 {
-		return fmt.Errorf("%s: VK_ERROR_DEVICE_LOST", op)
+		return fmt.Errorf("%s: %w", op, errDeviceLost)
 	}
 	return fmt.Errorf("%s: VkResult %d", op, r)
 }

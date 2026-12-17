@@ -2,7 +2,7 @@
 
 package vulkan
 
-// The compute path uses core Vulkan 1.0, one queue and no extensions. All
+// The generic compute path uses core Vulkan 1.0 and one queue. All
 // handles are 64 bits on the architectures supported by the loader.
 type deviceHandle uintptr
 type queueHandle uintptr
@@ -16,14 +16,15 @@ type deviceQueueCreateInfo struct {
 }
 
 type deviceCreateInfo struct {
-	sType                uint32
-	next                 uintptr
-	flags, queueCount    uint32
-	queues               *deviceQueueCreateInfo
-	layerCount           uint32
-	layers               uintptr
-	extensionCount       uint32
-	extensions, features uintptr
+	sType             uint32
+	next              *matrixFeatures
+	flags, queueCount uint32
+	queues            *deviceQueueCreateInfo
+	layerCount        uint32
+	layers            uintptr
+	extensionCount    uint32
+	extensions        **byte
+	features          uintptr
 }
 
 type memoryProperties struct {
@@ -75,7 +76,19 @@ type shaderStageInfo struct {
 	flags, stage   uint32
 	module         uintptr
 	name           *byte
-	specialization uintptr
+	specialization *specializationInfo
+}
+
+type specializationEntry struct {
+	id, offset uint32
+	size       uintptr
+}
+
+type specializationInfo struct {
+	count   uint32
+	entries *specializationEntry
+	size    uintptr
+	data    *MatrixTile
 }
 
 type computePipelineCreateInfo struct {

@@ -25,6 +25,12 @@ var rangeShader []byte
 //go:embed shader/quantize.spv
 var quantizeShader []byte
 
+//go:embed shader/quantize_packed.spv
+var packedQuantizeShader []byte
+
+//go:embed shader/matmul_coop.spv
+var cooperativeShader []byte
+
 //go:embed shader/quantized.spv
 var quantizedShader []byte
 
@@ -65,7 +71,10 @@ func (op operator) bindShared(d *device, shared *pipeline, buffers ...*buffer) (
 			return grid{}, fmt.Errorf("binding %d has %d elements, need %d", i, buffers[i].elements, size)
 		}
 	}
-	p, err := d.bindPipeline(shared, op.code, buffers...)
+	if op.shape == cooperativeGrid && !d.tile.fits(op.dims.inner, op.dims.cols) {
+		return grid{}, fmt.Errorf("unsupported cooperative matrix projection %+v", op.dims)
+	}
+	p, err := d.bindPipeline(shared, op.code, op.shape == cooperativeGrid, buffers...)
 	if err != nil {
 		return grid{}, err
 	}
@@ -82,6 +91,7 @@ type dispatchShape uint8
 
 const (
 	linearGrid dispatchShape = iota
+	cooperativeGrid
 	attentionGrid
 	softmaxGrid
 	contextGrid
@@ -95,6 +105,9 @@ func (g *grid) resize(rows uint32) {
 	switch g.shape {
 	case reductionGrid:
 		g.x, g.y, g.z = 128, 1, 1
+	case cooperativeGrid:
+		tile := g.pipeline.device.tile
+		g.x, g.y, g.z = g.dims.cols/(2*tile.N), (rows+tile.M-1)/tile.M, 1
 	case linearGrid:
 		g.x, g.y, g.z = (g.dims.cols+15)/16, (rows+15)/16, 1
 	case attentionGrid:
@@ -122,6 +135,25 @@ func activationRange(rows, inner uint32) operator {
 
 func quantize(rows, inner uint32) operator {
 	return operator{quantizeShader, dimensions{rows: rows, inner: inner}, reductionGrid, []uint32{rows * inner, 256, rows*inner + 1}}
+}
+
+func (tile MatrixTile) fits(inner, cols uint32) bool {
+	return tile.M != 0 && tile.N != 0 && tile.K != 0 && inner%tile.K == 0 && inner%2 == 0 && cols%(2*tile.N) == 0
+}
+
+// Sizes are in 32-bit buffer words, including the aligned scale header.
+func packedSize(rows, inner, m uint32) uint32 {
+	return 4 + ((rows+m-1)/m)*m*inner/2
+}
+
+func packedQuantize(rows, inner, m uint32) operator {
+	return operator{packedQuantizeShader, dimensions{rows, inner, m}, reductionGrid,
+		[]uint32{rows * inner, 256, packedSize(rows, inner, m)}}
+}
+
+func cooperativeLinear(rows, inner, cols uint32, tile MatrixTile) operator {
+	return operator{cooperativeShader, dimensions{rows, inner, cols}, cooperativeGrid,
+		[]uint32{packedSize(rows, inner, tile.M), cols * inner / 2, 2 * cols, rows * cols}}
 }
 
 func quantizedLinear(rows, inner, cols uint32) operator {

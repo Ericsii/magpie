@@ -29,7 +29,7 @@ func (m *Model) failVulkan(err error) {
 	}
 }
 
-func openVulkan(dir string, nt *net) (*vulkan.Model, error) {
+func openVulkan(dir string, nt *net, check func(*vulkan.Model) error) (*vulkan.Model, error) {
 	matrix := func(q *qmat, bias []float32) vulkan.Matrix {
 		return vulkan.Matrix{Values: q.w, Scale: q.scale, Zero: q.zp, Bias: bias}
 	}
@@ -42,7 +42,7 @@ func openVulkan(dir string, nt *net) (*vulkan.Model, error) {
 			Gamma1: l.ln1w, Beta1: l.ln1b, Gamma2: l.ln2w, Beta2: l.ln2b, Smooth: l.smooth,
 		}
 	}
-	return vulkan.Open(dir, &w)
+	return vulkan.Open(dir, &w, check)
 }
 
 // As with npuRead, tests can exercise a driver error without losing a device.
@@ -100,18 +100,23 @@ func (m *Model) TryVulkan(dir string) {
 
 // Never send a real window to a driver until its probe agrees with bert.go.
 func (m *Model) loadVulkan(dir string) {
-	vk, err := openVulkan(dir, m.net)
-	if vk != nil {
-		m.vk = vk
-		ids := tokenIDs(m.tok.encode(npuProbe), 0)
-		var got []float32
-		got, err = m.readVulkan(ids)
-		if err == nil {
-			err = labelsAgree(got, m.net.logits(ids, 1), m.net.labels)
+	var ids []int
+	var want []float32
+	vk, err := openVulkan(dir, m.net, func(candidate *vulkan.Model) error {
+		if ids == nil {
+			ids = tokenIDs(m.tok.encode(npuProbe), 0)
+			want = m.net.logits(ids, 1)
 		}
-	}
+		probe := Model{net: m.net, vk: candidate}
+		got, err := probe.readVulkan(ids)
+		if err != nil {
+			return err
+		}
+		return labelsAgree(got, want, m.net.labels)
+	})
 	if err != nil {
 		m.failVulkan(err)
-		m.vk = nil
+		return
 	}
+	m.vk = vk
 }

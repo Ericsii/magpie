@@ -5,6 +5,7 @@ package vulkan
 import (
 	"errors"
 	"fmt"
+	"runtime"
 )
 
 // vulkan owns the loader and its global dispatch table. Instances must be
@@ -47,7 +48,15 @@ func newVulkan(lib library) (*vulkan, error) {
 func (vk *vulkan) close() { vk.lib.close() }
 
 func (vk *vulkan) createInstance() (*instance, error) {
-	ci := instanceCreateInfo{sType: 1} // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, no layers or extensions
+	ci := instanceCreateInfo{sType: 1}
+	var version uint32
+	var pins runtime.Pinner
+	defer pins.Unpin()
+	fn := getInstanceProcAddr(vk.vkGetInstanceProcAddr, 0, "vkEnumerateInstanceVersion")
+	if fn != 0 && enumerateVersion(fn, &version) == 0 && version >= api12 {
+		ci.application = &applicationInfo{apiVersion: min(version, api13)}
+		pins.Pin(ci.application)
+	}
 	var handle instanceHandle
 	r := createInstance(vk.vkCreateInstance, &ci, &handle)
 	if r == -9 { // VK_ERROR_INCOMPATIBLE_DRIVER: no ICD can create an instance
@@ -56,5 +65,10 @@ func (vk *vulkan) createInstance() (*instance, error) {
 	if r != 0 {
 		return nil, fmt.Errorf("vkCreateInstance: VkResult %d", r)
 	}
-	return vk.bindInstance(handle)
+	i, err := vk.bindInstance(handle)
+	if err == nil && ci.application != nil {
+		i.apiVersion = ci.application.apiVersion
+		i.bindCooperative(vk.vkGetInstanceProcAddr)
+	}
+	return i, err
 }

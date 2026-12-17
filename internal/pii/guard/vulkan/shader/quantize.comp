@@ -1,12 +1,21 @@
 #version 450
 
 // Finish the tensor-wide reduction in each workgroup so quantization needs
-// no third dispatch. Keep centered integer values in FP32 and append scale.
+// no third dispatch. The cooperative variant packs pairs of exact integers
+// and puts the FP32 scale before the 16-byte-aligned activation matrix.
 layout(local_size_x=128) in;
+#ifdef PACKED
+layout(push_constant) uniform Shape { uint rows, inner, tileRows; } s;
+#else
 layout(push_constant) uniform Shape { uint rows, inner; } s;
+#endif
 layout(std430, binding=0) readonly buffer Input { float x[]; };
 layout(std430, binding=1) readonly buffer Partial { vec2 ranges[]; };
+#ifdef PACKED
+layout(std430, binding=2) writeonly buffer Output { float factor; layout(offset=16) uint packedQ[]; };
+#else
 layout(std430, binding=2) writeonly buffer Output { float q[]; };
+#endif
 shared float low[128], high[128];
 void main() {
     uint lane = gl_LocalInvocationID.x;
@@ -23,8 +32,21 @@ void main() {
     float scale = high[0] == low[0] ? 1.0 : (high[0] - low[0]) / 255.0;
     float zp = roundEven(clamp(-low[0]/scale, 0.0, 255.0));
     uint n = s.rows*s.inner;
+#ifdef PACKED
+    uint padded = ((s.rows+s.tileRows-1)/s.tileRows)*s.tileRows*s.inner;
+    for (uint j = gl_GlobalInvocationID.x*2; j < padded; j += 2*128*128) {
+        uint pair = 0;
+        if (j < n) {
+            vec2 values = vec2(x[j], x[j+1]);
+            pair = packHalf2x16(clamp(roundEven(values/scale), -zp, 255.0-zp));
+        }
+        packedQ[j/2] = pair;
+    }
+    if (gl_GlobalInvocationID.x == 0) factor = scale;
+#else
     for (uint j = gl_GlobalInvocationID.x; j < n; j += 128*128) {
         q[j] = clamp(roundEven(x[j]/scale), -zp, 255.0-zp);
     }
     if (gl_GlobalInvocationID.x == 0) q[n] = scale;
+#endif
 }

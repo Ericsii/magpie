@@ -6,15 +6,19 @@ import "fmt"
 
 // Instance commands are resolved for this handle, never shared across instances.
 type instance struct {
-	handle                                   instanceHandle
-	vkDestroyInstance                        uintptr
-	vkEnumeratePhysicalDevices               uintptr
-	vkGetPhysicalDeviceProperties            uintptr
-	vkGetPhysicalDeviceQueueFamilyProperties uintptr
-	vkGetPhysicalDeviceMemoryProperties      uintptr
-	vkCreateDevice                           uintptr
-	vkDestroyDevice                          uintptr
-	vkGetDeviceProcAddr                      uintptr
+	handle                                                       instanceHandle
+	vkDestroyInstance                                            uintptr
+	vkEnumeratePhysicalDevices                                   uintptr
+	vkGetPhysicalDeviceProperties                                uintptr
+	vkGetPhysicalDeviceQueueFamilyProperties                     uintptr
+	vkGetPhysicalDeviceMemoryProperties                          uintptr
+	vkCreateDevice                                               uintptr
+	vkDestroyDevice                                              uintptr
+	vkGetDeviceProcAddr                                          uintptr
+	apiVersion                                                   uint32
+	vkEnumerateDeviceExtensionProperties                         uintptr
+	vkGetPhysicalDeviceFeatures2, vkGetPhysicalDeviceProperties2 uintptr
+	vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR            uintptr
 }
 
 func (vk *vulkan) bindInstance(handle instanceHandle) (*instance, error) {

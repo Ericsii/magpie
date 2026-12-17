@@ -3,9 +3,13 @@
 package vulkan
 
 import (
+	"errors"
 	"fmt"
+	"log"
+	"math"
 	"slices"
 	"sync"
+	"unsafe"
 )
 
 const (
@@ -18,6 +22,7 @@ const (
 type Model struct {
 	Device               string
 	DriverVersion        uint32
+	Cooperative          MatrixTile
 	mu                   sync.Mutex
 	vk                   *vulkan
 	inst                 *instance
@@ -32,7 +37,8 @@ type Model struct {
 
 // Open returns nil, nil without a loader or a compute GPU. Probe and Open
 // cannot share physical device handles: they belong to a particular instance.
-func Open(dir string, w *Weights) (*Model, error) {
+// check runs on each newly built graph before it can serve requests.
+func Open(dir string, w *Weights, check func(*Model) error) (*Model, error) {
 	vk, err := openVulkan(loaderName)
 	if err != nil || vk == nil {
 		return nil, err
@@ -58,22 +64,46 @@ func Open(dir string, w *Weights) (*Model, error) {
 		if err := checkDriver(dir, info.VendorID, info.DeviceID, info.DriverVersion); err != nil {
 			return err
 		}
-		d, err := m.inst.createDevice(devices[i], uint32(info.ComputeQueue))
-		if err != nil {
-			return err
-		}
-		m.d = d
-		if err := m.build(w); err != nil {
-			m.releaseDevice()
-			return err
-		}
 		m.Device, m.DriverVersion = info.Name, info.DriverVersion
-		return nil
+		err := tryProjection(info.Cooperative, func(tile MatrixTile) error {
+			d, err := m.inst.createDevice(devices[i], uint32(info.ComputeQueue), tile)
+			if err != nil {
+				return err
+			}
+			m.d, m.Cooperative = d, tile
+			if err = m.build(w); err == nil {
+				err = check(m)
+				if err != nil && tile.M == 0 {
+					err = rejectedDevice{err}
+				}
+			}
+			if err != nil {
+				m.releaseDevice()
+			}
+			return err
+		})
+		if errors.Is(err, errDeviceLost) {
+			return rejectedDevice{err}
+		}
+		return err
 	})
 	if !ok {
 		return nil, err
 	}
 	return m, nil
+}
+
+// A rejected optional pipeline gets a fresh core device on the same GPU.
+// Never retry a lost device or reuse a failed graph's packed tensors.
+func tryProjection(tile MatrixTile, try func(MatrixTile) error) error {
+	if tile.M != 0 {
+		err := try(tile)
+		if err == nil || errors.Is(err, errDeviceLost) {
+			return err
+		}
+		log.Printf("pii: cooperative matrix unavailable, retrying generic Vulkan: %v", err)
+	}
+	return try(MatrixTile{})
 }
 
 // builder records the first initialization error. Everything allocated up
@@ -164,6 +194,7 @@ func (b *builder) add(op operator, buffers ...*buffer) {
 	if b.err != nil {
 		return
 	}
+	// Each builder has a single immutable tile specialization per shader.
 	key := &op.code[0]
 	g, err := op.bindShared(b.m.d, b.shared[key], buffers...)
 	if err != nil {
@@ -180,8 +211,12 @@ func (b *builder) project(x, out *buffer, w Matrix, k, n int) {
 	if b.err != nil {
 		return
 	}
-	if len(w.Values) != k*n || len(w.Scale) != n || len(w.Zero) != n {
+	if len(w.Values) != k*n || len(w.Scale) != n || len(w.Zero) != n || len(w.Bias) != n {
 		b.err = fmt.Errorf("Vulkan: invalid %dx%d projection", k, n)
+		return
+	}
+	if tile := b.m.Cooperative; tile.fits(uint32(k), uint32(n)) {
+		b.projectPacked(x, out, w, k, n, tile)
 		return
 	}
 	// Keep the integers centered. Store column scales after the weights
@@ -203,6 +238,42 @@ func (b *builder) project(x, out *buffer, w Matrix, k, n int) {
 	b.add(quantizedLinear(maxTokens, uint32(k), uint32(n)), b.quantized, weights, b.vector(w.Bias, n), out)
 }
 
+// All centered INT8 weights are exact binary16 integers, including +/-255.
+// Write directly into staging, two halves per 32-bit buffer word.
+func packColumns(dst []float32, w Matrix, k int) {
+	halves := unsafe.Slice((*uint16)(unsafe.Pointer(&dst[0])), len(dst)*2)
+	for c, zp := range w.Zero {
+		for j, v := range w.Values[c*k:][:k] {
+			val := int32(v) - zp
+			var bits uint16
+			if val != 0 {
+				f := math.Float32bits(float32(val))
+				// Keep the sign and rebase the exponent from 127 to 15.
+				bits = uint16(f>>16)&0x8000 | uint16(((f&0x7fffffff)-(112<<23))>>13)
+			}
+			halves[c*k+j] = bits
+		}
+	}
+}
+
+func (b *builder) projectPacked(x, out *buffer, w Matrix, k, n int, tile MatrixTile) {
+	weights, data := b.weight(k * n / 2)
+	if b.err != nil {
+		return
+	}
+	packColumns(data, w, k)
+	affine, params := b.weight(2 * n)
+	if b.err != nil {
+		return
+	}
+	for j, scale := range w.Scale {
+		params[2*j], params[2*j+1] = scale, w.Bias[j]
+	}
+	b.add(activationRange(maxTokens, uint32(k)), x, b.ranges)
+	b.add(packedQuantize(maxTokens, uint32(k), tile.M), x, b.ranges, b.quantized)
+	b.add(cooperativeLinear(maxTokens, uint32(k), uint32(n), tile), b.quantized, weights, affine, out)
+}
+
 func (m *Model) build(w *Weights) error {
 	b := builder{m: m, shared: make(map[*byte]*pipeline)}
 	// The largest projection has intermediate columns, each with hidden
@@ -214,7 +285,12 @@ func (m *Model) build(w *Weights) error {
 	defer staging.close()
 	b.staging = staging
 	b.ranges = b.scratch(256)
-	b.quantized = b.scratch(maxTokens*intermediate + 1)
+	words := maxTokens*intermediate + 1
+	if m.Cooperative.M != 0 {
+		// The smaller classifier still consumes the generic FP32 representation.
+		words = max(maxTokens*hidden+1, int(packedSize(maxTokens, intermediate, m.Cooperative.M)))
+	}
+	b.quantized = b.scratch(words)
 	m.input = b.alloc(maxTokens*hidden, transferSrc, mapped)
 	m.state = b.alloc(maxTokens*hidden, storageUsage|transferDst, deviceLocal)
 	m.output = b.alloc(maxTokens*classes, storageUsage, mapped)
@@ -309,6 +385,7 @@ func (m *Model) Close() {
 
 // Keep the instance alive while trying another physical device.
 func (m *Model) releaseDevice() {
+	m.failure, m.rows = nil, 0
 	if m.cmd != nil {
 		m.cmd.close()
 		m.cmd = nil

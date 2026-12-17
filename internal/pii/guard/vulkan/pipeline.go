@@ -25,11 +25,11 @@ type pipeline struct {
 }
 
 func (d *device) newPipeline(code []byte, buffers ...*buffer) (*pipeline, error) {
-	return d.bindPipeline(nil, code, buffers...)
+	return d.bindPipeline(nil, code, false, buffers...)
 }
 
 // Each layer needs its own descriptor set, not another shader compilation.
-func (d *device) bindPipeline(shared *pipeline, code []byte, buffers ...*buffer) (*pipeline, error) {
+func (d *device) bindPipeline(shared *pipeline, code []byte, cooperative bool, buffers ...*buffer) (*pipeline, error) {
 	if len(code) < 20 || len(code)%4 != 0 || binary.LittleEndian.Uint32(code) != 0x07230203 {
 		return nil, errors.New("invalid SPIR-V header or length")
 	}
@@ -48,7 +48,7 @@ func (d *device) bindPipeline(shared *pipeline, code []byte, buffers ...*buffer)
 	} else if err := p.createLayouts(uint32(len(buffers))); err != nil {
 		p.close()
 		return nil, err
-	} else if err := p.compile(code); err != nil {
+	} else if err := p.compile(code, cooperative); err != nil {
 		p.close()
 		return nil, err
 	}
@@ -110,7 +110,7 @@ func (p *pipeline) bindBuffers(buffers []*buffer) error {
 	return nil
 }
 
-func (p *pipeline) compile(code []byte) error {
+func (p *pipeline) compile(code []byte, cooperative bool) error {
 	d := p.device
 	var pins runtime.Pinner
 	defer pins.Unpin()
@@ -132,6 +132,17 @@ func (p *pipeline) compile(code []byte) error {
 	info := computePipelineCreateInfo{
 		sType: 29, layout: p.layout, baseIndex: -1,
 		stage: shaderStageInfo{sType: 18, stage: computeStage, module: module, name: &entry[0]},
+	}
+	if cooperative {
+		// The shader uses one full subgroup, not a fixed vendor warp size.
+		tile := d.tile
+		entries := [4]specializationEntry{{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}}
+		pins.Pin(&tile)
+		pins.Pin(&entries[0])
+		spec := &specializationInfo{4, &entries[0], unsafe.Sizeof(tile), &tile}
+		pins.Pin(spec)
+		info.stage.flags = 2 // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT
+		info.stage.specialization = spec
 	}
 	var handle uintptr
 	if r := createPipeline(d.vkCreateComputePipelines, d.handle, &info, &handle); r != 0 {

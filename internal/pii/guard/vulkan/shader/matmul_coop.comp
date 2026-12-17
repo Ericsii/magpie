@@ -1,0 +1,52 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#pragma use_vulkan_memory_model
+
+// One full subgroup owns two adjacent column tiles. X is padded with zeros
+// to a whole M tile by the quantizer. K and 2*N divide the encoder widths.
+layout(constant_id=0) const uint M = 16;
+layout(constant_id=1) const uint N = 16;
+layout(constant_id=2) const uint K = 16;
+layout(local_size_x_id=3) in;
+layout(push_constant) uniform Shape { uint rows, inner, cols; } s;
+layout(std430, binding=0) readonly buffer Input {
+    float scale;
+    layout(offset=16) float16_t x[];
+};
+layout(std430, binding=1) readonly buffer Weights { float16_t w[]; };
+layout(std430, binding=2) readonly buffer Affine { vec2 scaleBias[]; };
+layout(std430, binding=3) writeonly buffer Output { float y[]; };
+
+// Fragment-to-lane mappings are implementation defined. Only the epilogue
+// needs shared memory, read linearly across lanes after a single barrier.
+shared float sums[M*2*N];
+void main() {
+    uint row = gl_WorkGroupID.y * M;
+    uint col = gl_WorkGroupID.x * (2*N);
+    coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator> lo, hi;
+    lo = coopmat<float, gl_ScopeSubgroup, M, N, gl_MatrixUseAccumulator>(0.0);
+    hi = lo;
+    // Load packed A and B directly into fragments. B is already column-major.
+    for (uint k = 0; k < s.inner; k += K) {
+        coopmat<float16_t, gl_ScopeSubgroup, M, K, gl_MatrixUseA> a;
+        coopmat<float16_t, gl_ScopeSubgroup, K, N, gl_MatrixUseB> b0, b1;
+        coopMatLoad(a, x, row*s.inner+k, s.inner, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(b0, w, col*s.inner+k, s.inner, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(b1, w, (col+N)*s.inner+k, s.inner, gl_CooperativeMatrixLayoutColumnMajor);
+        lo = coopMatMulAdd(a, b0, lo);
+        hi = coopMatMulAdd(a, b1, hi);
+    }
+    coopMatStore(lo, sums, 0, 2*N, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(hi, sums, N, 2*N, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    uint count = min(M, s.rows-row) * (2*N);
+    for (uint j=gl_LocalInvocationIndex; j<count; j+=gl_WorkGroupSize.x) {
+        uint c = col + j%(2*N);
+        vec2 sb = scaleBias[c];
+        precise float factor = scale * sb.x;
+        y[(row+j/(2*N))*s.cols+c] = sums[j] * factor + sb.y;
+    }
+}

@@ -20,6 +20,11 @@ func TestVulkanCompute(t *testing.T) {
 
 func withComputeGPU(t *testing.T, run func(*testing.T, *device)) {
 	t.Helper()
+	withGPU(t, false, run)
+}
+
+func withGPU(t *testing.T, cooperative bool, run func(*testing.T, *device)) {
+	t.Helper()
 	vk, err := openVulkan(loaderName)
 	if err != nil {
 		t.Fatal(err)
@@ -48,10 +53,17 @@ func withComputeGPU(t *testing.T, run func(*testing.T, *device)) {
 		if !candidate.ComputeGPU() {
 			continue
 		}
+		var tile MatrixTile
+		if cooperative {
+			tile = inst.cooperativeTile(pd, props.apiVersion)
+			if tile.M == 0 {
+				continue
+			}
+		}
 		found = true
 		name, _, _ := bytes.Cut(props.name[:], []byte{0})
 		t.Run(string(name), func(t *testing.T) {
-			d, err := inst.createDevice(pd, uint32(family))
+			d, err := inst.createDevice(pd, uint32(family), tile)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,6 +72,9 @@ func withComputeGPU(t *testing.T, run func(*testing.T, *device)) {
 		})
 	}
 	if !found {
+		if cooperative {
+			t.Skip("no compatible VK_KHR_cooperative_matrix FP16/FP32 tile")
+		}
 		t.Skip("no hardware Vulkan compute queue")
 	}
 }

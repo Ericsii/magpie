@@ -34,6 +34,25 @@ func getProperties(fn uintptr, device physicalDevice, out *physicalDevicePropert
 	syscall.SyscallN(fn, uintptr(device), uintptr(unsafe.Pointer(out)))
 }
 
+func enumerateVersion(fn uintptr, version *uint32) int32 {
+	r, _, _ := syscall.SyscallN(fn, uintptr(unsafe.Pointer(version)))
+	return int32(r)
+}
+
+func enumerateExtensions(fn uintptr, pd physicalDevice, count *uint32, out *extensionProperty) int32 {
+	r, _, _ := syscall.SyscallN(fn, uintptr(pd), 0, uintptr(unsafe.Pointer(count)), uintptr(unsafe.Pointer(out)))
+	return int32(r)
+}
+
+func enumerateMatrices(fn uintptr, pd physicalDevice, count *uint32, out *matrixProperty) int32 {
+	r, _, _ := syscall.SyscallN(fn, uintptr(pd), uintptr(unsafe.Pointer(count)), uintptr(unsafe.Pointer(out)))
+	return int32(r)
+}
+
+func queryPhysicalDevice(fn uintptr, pd physicalDevice, out unsafe.Pointer) {
+	syscall.SyscallN(fn, uintptr(pd), uintptr(out))
+}
+
 func getQueueFamilies(fn uintptr, device physicalDevice, count *uint32, out *queueFamilyProperties) {
 	syscall.SyscallN(fn, uintptr(device), uintptr(unsafe.Pointer(count)), uintptr(unsafe.Pointer(out)))
 }

@@ -35,7 +35,7 @@ func (inst *instance) describe(handles []physicalDevice) []Device {
 	for _, h := range handles {
 		p := inst.properties(h)
 		name, _, _ := bytes.Cut(p.name[:], []byte{0})
-		devices = append(devices, Device{
+		d := Device{
 			Name:          string(name),
 			APIVersion:    p.apiVersion,
 			DriverVersion: p.driverVersion,
@@ -43,7 +43,11 @@ func (inst *instance) describe(handles []physicalDevice) []Device {
 			DeviceID:      p.deviceID,
 			Type:          p.deviceType,
 			ComputeQueue:  computeQueue(inst.queueFamilies(h)),
-		})
+		}
+		if d.ComputeGPU() {
+			d.Cooperative = inst.cooperativeTile(h, d.APIVersion)
+		}
+		devices = append(devices, d)
 	}
 	return devices
 }

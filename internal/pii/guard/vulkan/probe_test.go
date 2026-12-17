@@ -38,6 +38,7 @@ func TestVulkanProbe(t *testing.T) {
 			t.Fatalf("invalid VkPhysicalDeviceProperties for device %d", i)
 		}
 		if d.ComputeGPU() {
+			t.Logf("VK_KHR_cooperative_matrix FP16/FP32 tile (zero = generic): %+v", d.Cooperative)
 			gpus++
 		}
 	}

@@ -2,6 +2,8 @@
 // system loader on demand, without a window or a Vulkan SDK.
 package vulkan
 
+import "errors"
+
 // Device describes a physical device, not a live Vulkan handle. DriverVersion
 // is vendor-specific; only APIVersion uses Vulkan's version encoding.
 type Device struct {
@@ -10,8 +12,14 @@ type Device struct {
 	DriverVersion uint32
 	VendorID      uint32
 	DeviceID      uint32
-	Type          uint32 // VkPhysicalDeviceType
-	ComputeQueue  int    // first compute queue family, or -1 if none
+	Type          uint32     // VkPhysicalDeviceType
+	ComputeQueue  int        // first compute queue family, or -1 if none
+	Cooperative   MatrixTile // zero if the encoder must use ordinary compute
+}
+
+// MatrixTile describes one subgroup FP16 multiply with FP32 accumulation.
+type MatrixTile struct {
+	M, N, K, Subgroup uint32
 }
 
 const (
@@ -20,6 +28,9 @@ const (
 	virtualGPU    = 3
 	CPU           = 4
 )
+
+// A failed accuracy probe or device loss ends initialization on CPU.
+type rejectedDevice struct{ error }
 
 // Try hardware in preference order, preserving loader order within a class.
 // Virtual GPUs remain visible to diagnostics but aren't auto-selected.
@@ -32,6 +43,10 @@ func selectGPU(devices []Device, try func(int) error) (bool, error) {
 			}
 			if last = try(i); last == nil {
 				return true, nil
+			}
+			var rejected rejectedDevice
+			if errors.As(last, &rejected) {
+				return false, rejected.error
 			}
 		}
 	}

@@ -9,8 +9,9 @@ func Probe() ([]Device, error) { return nil, nil }
 type Model struct {
 	Device        string
 	DriverVersion uint32
+	Cooperative   MatrixTile
 }
 
-func Open(string, *Weights) (*Model, error)                { return nil, nil }
-func (*Model) Run(int, func([]float32)) ([]float32, error) { return nil, ErrClosed }
-func (*Model) Close()                                      {}
+func Open(string, *Weights, func(*Model) error) (*Model, error) { return nil, nil }
+func (*Model) Run(int, func([]float32)) ([]float32, error)      { return nil, ErrClosed }
+func (*Model) Close()                                           {}

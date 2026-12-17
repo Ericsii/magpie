@@ -7,11 +7,19 @@ type physicalDevice uintptr
 
 // 64-bit layouts from vulkan_core.h. The driver writes the entire
 // VkPhysicalDeviceProperties even when we only read a few fields.
+type applicationInfo struct {
+	sType                     uint32
+	next, name                uintptr
+	version                   uint32
+	engine                    uintptr
+	engineVersion, apiVersion uint32
+}
+
 type instanceCreateInfo struct {
 	sType          uint32
 	next           uintptr
 	flags          uint32
-	application    uintptr
+	application    *applicationInfo
 	layerCount     uint32
 	layers         uintptr
 	extensionCount uint32

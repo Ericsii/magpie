@@ -49,7 +49,8 @@ func (d *device) computeCommand(input, local *buffer, grids []grid) (*command, e
 	}
 	return d.record(func(cmd commandHandle) {
 		if input != nil {
-			copyBuffer(d.vkCmdCopyBuffer, cmd, input.handle, local.handle, &bufferCopy{size: uint64(grids[0].dims.rows) * hidden * 4})
+			shape := grids[0].dims // first dispatch reduces the live input tensor
+			copyBuffer(d.vkCmdCopyBuffer, cmd, input.handle, local.handle, &bufferCopy{size: uint64(shape.rows) * uint64(shape.inner) * 4})
 			d.afterCopy(cmd)
 		}
 		d.dispatchGrids(cmd, grids)

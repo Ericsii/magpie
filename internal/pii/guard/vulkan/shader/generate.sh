@@ -14,8 +14,12 @@ trap 'rm -f "$out"' EXIT
 build() {
     dst=$1
     shift
-    glslangValidator -V --target-env vulkan1.0 -g0 -o "$out" "$@"
-    spirv-val --target-env vulkan1.0 "$out"
+    case "$dst" in
+        matmul_coop.spv) target=vulkan1.2 ;;
+        *) target=vulkan1.0 ;;
+    esac
+    glslangValidator -V --target-env "$target" -g0 -o "$out" "$@"
+    spirv-val --target-env "$target" "$out"
     case "$mode" in
         --check) cmp "$out" "$dst" ;;
         '') cp "$out" "$dst"; chmod 644 "$dst" ;;
@@ -27,3 +31,4 @@ for src in *.comp; do
     build "${src%.comp}.spv" "$src"
 done
 build quantized.spv -DQUANTIZED=1 matmul.comp
+build quantize_packed.spv -DPACKED=1 quantize.comp
