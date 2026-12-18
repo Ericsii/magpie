@@ -11,6 +11,7 @@ const (
 	deviceLocal  = 1
 	hostVisible  = 2
 	hostCoherent = 4
+	hostCached   = 8
 	mapped       = hostVisible | hostCoherent
 
 	transferSrc  = 1
@@ -28,7 +29,8 @@ type buffer struct {
 }
 
 func (m *memoryProperties) memoryType(bits, required uint32) (uint32, bool) {
-	// Prefer private VRAM to the host-visible BAR, but allow unified memory.
+	// Prefer private VRAM for device-local buffers, and cached system RAM
+	// for host-visible buffers so CPU reads/writes avoid write-combined stalls.
 	var fallback uint32
 	found := false
 	for i := uint32(0); i < m.count; i++ {
@@ -36,7 +38,15 @@ func (m *memoryProperties) memoryType(bits, required uint32) (uint32, bool) {
 		if bits&(1<<i) == 0 || flags&required != required {
 			continue
 		}
-		if required != deviceLocal || flags&hostVisible == 0 {
+		if required == deviceLocal {
+			if flags&hostVisible == 0 {
+				return i, true
+			}
+		} else if required&hostVisible != 0 {
+			if flags&hostCached != 0 {
+				return i, true
+			}
+		} else {
 			return i, true
 		}
 		if !found {

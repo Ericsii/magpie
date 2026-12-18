@@ -1,0 +1,57 @@
+#version 450
+
+// Token embedding lookup + position/type add + LayerNorm directly into state [rows, 384].
+// Word weights are packed uint8 (4 per uint32). Tables packs [wordScale(384), wordZP(384),
+// embLNw(384), embLNb(384), (pos[posIDs[t]] + typ)(512*384)].
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer TokenIDs { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Word { uint wordPacked[]; };
+layout(std430, binding = 2) readonly buffer Tables { float tbl[]; };
+layout(std430, binding = 3) writeonly buffer Output { float state[]; };
+shared float scratch[128];
+
+float reduceSum(float value) {
+    uint lane = gl_LocalInvocationID.x;
+    scratch[lane] = value;
+    barrier();
+    for (uint step = 64u; step > 0u; step >>= 1u) {
+        if (lane < step) scratch[lane] += scratch[lane + step];
+        barrier();
+    }
+    float sum = scratch[0];
+    barrier();
+    return sum;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    uint id = ids[t];
+    uint wordBase = id * 96u; // 384 bytes / 4 = 96 uints per token
+    uint posBase = 1536u + t * 384u;
+
+    vec3 v;
+    for (uint j = 0u; j < 3u; ++j) {
+        uint c = lane + j * 128u;
+        uint packed = wordPacked[wordBase + (c >> 2u)];
+        float w = float((packed >> ((c & 3u) * 8u)) & 0xffu);
+        v[j] = (w - tbl[384u + c]) * tbl[c] + tbl[posBase + c];
+    }
+
+    // Shift by element 0 (matching layernorm.comp) for numerical stability.
+    if (lane == 0u) scratch[0] = v.x;
+    barrier();
+    float offset = scratch[0];
+    barrier();
+
+    v -= offset;
+    v -= reduceSum(v.x + v.y + v.z) / 384.0;
+    float variance = reduceSum(dot(v, v)) / 384.0;
+    v *= inversesqrt(variance + 1e-12);
+
+    uint outBase = t * 384u;
+    for (uint j = 0u; j < 3u; ++j) {
+        uint c = lane + j * 128u;
+        state[outBase + c] = v[j] * tbl[768u + c] + tbl[1152u + c];
+    }
+}

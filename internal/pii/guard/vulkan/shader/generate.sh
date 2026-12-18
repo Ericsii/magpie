@@ -15,7 +15,7 @@ build() {
     dst=$1
     shift
     case "$dst" in
-        matmul_coop.spv) target=vulkan1.2 ;;
+        matmul_coop.spv|matmul_coop_64.spv|matmul_fp16_64.spv|matmul_fp16_64_gelu.spv|matmul_fp16_32x64.spv|flash_attention_coop.spv|layernorm_sg.spv) target=vulkan1.2 ;;
         *) target=vulkan1.0 ;;
     esac
     glslangValidator -V --target-env "$target" -g0 -o "$out" "$@"
@@ -32,3 +32,4 @@ for src in *.comp; do
 done
 build quantized.spv -DQUANTIZED=1 matmul.comp
 build quantize_packed.spv -DPACKED=1 quantize.comp
+build matmul_fp16_64_gelu.spv -DFUSE_GELU=1 matmul_fp16_64.comp

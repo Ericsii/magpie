@@ -1,0 +1,93 @@
+#version 450
+
+// Fused FlashAttention for packed QKV [tokens,3,12,32] -> ctx [tokens,12,32].
+// Eight queries share each 32-key/value tile in shared memory with online
+// softmax in FP32, avoiding the [heads,tokens,tokens] score buffer entirely.
+layout(local_size_x = 32, local_size_y = 8) in;
+layout(push_constant) uniform Shape { uint rows; } s;
+layout(std430, binding = 0) readonly buffer Input { float qkv[]; };
+layout(std430, binding = 1) writeonly buffer Output { float ctx[]; };
+
+shared float sQ[8][33];
+shared float sK[32][33];
+shared float sV[32][33];
+shared float sP[8][33];
+shared float sRed[8][32];
+
+void main() {
+    uint c = gl_LocalInvocationID.x;
+    uint y = gl_LocalInvocationID.y;
+    uint h = gl_WorkGroupID.y;
+    uint q = gl_WorkGroupID.x * 8 + y;
+
+    // Pre-scale Q by 1/sqrt(32) once.
+    const float invSqrtD = 0.17677669529663689;
+    sQ[y][c] = q < s.rows ? qkv[q * 1152 + h * 32 + c] * invSqrtD : 0.0;
+
+    float m = -3.402823466e38;
+    float l = 0.0;
+    float acc = 0.0;
+
+    for (uint base = 0; base < s.rows; base += 32) {
+        for (uint j = y; j < 32; j += 8) {
+            uint kIdx = base + j;
+            bool valid = kIdx < s.rows;
+            uint off = kIdx * 1152 + h * 32 + c;
+            sK[j][c] = valid ? qkv[off + 384] : 0.0;
+            sV[j][c] = valid ? qkv[off + 768] : 0.0;
+        }
+        barrier();
+
+        bool validKey = q < s.rows && base + c < s.rows;
+        float score = -3.402823466e38;
+        if (validKey) {
+            float dotQK = 0.0;
+            for (uint d = 0; d < 32; ++d) {
+                dotQK = fma(sQ[y][d], sK[c][d], dotQK);
+            }
+            score = dotQK;
+        }
+
+        sRed[y][c] = score;
+        barrier();
+        if (c < 16) sRed[y][c] = max(sRed[y][c], sRed[y][c + 16]);
+        barrier();
+        if (c < 8)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 8]);
+        barrier();
+        if (c < 4)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 4]);
+        barrier();
+        if (c < 2)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 2]);
+        barrier();
+        if (c == 0) sRed[y][0] = max(sRed[y][0], sRed[y][1]);
+        barrier();
+
+        float mNew = max(m, sRed[y][0]);
+        float alpha = l > 0.0 ? exp(m - mNew) : 0.0;
+        float p = validKey ? exp(score - mNew) : 0.0;
+        sP[y][c] = p;
+        sRed[y][c] = p;
+        barrier();
+        if (c < 16) sRed[y][c] += sRed[y][c + 16];
+        barrier();
+        if (c < 8)  sRed[y][c] += sRed[y][c + 8];
+        barrier();
+        if (c < 4)  sRed[y][c] += sRed[y][c + 4];
+        barrier();
+        if (c < 2)  sRed[y][c] += sRed[y][c + 2];
+        barrier();
+        if (c == 0) sRed[y][0] += sRed[y][1];
+        barrier();
+
+        acc *= alpha;
+        for (uint j = 0; j < 32; ++j) {
+            acc = fma(sP[y][j], sV[j][c], acc);
+        }
+        m = mNew;
+        l = l * alpha + sRed[y][0];
+        barrier();
+    }
+
+    if (q < s.rows) {
+        ctx[q * 384 + h * 32 + c] = acc / l;
+    }
+}

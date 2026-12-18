@@ -31,6 +31,18 @@ var packedQuantizeShader []byte
 //go:embed shader/matmul_coop.spv
 var cooperativeShader []byte
 
+//go:embed shader/matmul_coop_64.spv
+var cooperativeTiledShader []byte
+
+//go:embed shader/matmul_fp16_64.spv
+var cooperativeFP16Shader []byte
+
+//go:embed shader/matmul_fp16_64_gelu.spv
+var cooperativeFP16GeluShader []byte
+
+//go:embed shader/matmul_fp16_32x64.spv
+var cooperativeFP16NarrowShader []byte
+
 //go:embed shader/quantized.spv
 var quantizedShader []byte
 
@@ -43,11 +55,23 @@ var softmaxShader []byte
 //go:embed shader/context.spv
 var contextShader []byte
 
+//go:embed shader/flash_attention.spv
+var flashAttentionShader []byte
+
+//go:embed shader/flash_attention_coop.spv
+var flashAttentionCoopShader []byte
+
 //go:embed shader/layernorm.spv
 var layerNormShader []byte
 
+//go:embed shader/layernorm_sg.spv
+var layerNormSubgroupShader []byte
+
 //go:embed shader/gelu.spv
 var geluShader []byte
+
+//go:embed shader/embed.spv
+var embedShader []byte
 
 // An operator describes one dispatch. bind validates the live range of
 // every binding and gives the caller a pipeline to close after use.
@@ -71,10 +95,16 @@ func (op operator) bindShared(d *device, shared *pipeline, buffers ...*buffer) (
 			return grid{}, fmt.Errorf("binding %d has %d elements, need %d", i, buffers[i].elements, size)
 		}
 	}
-	if op.shape == cooperativeGrid && !d.tile.fits(op.dims.inner, op.dims.cols) {
+	if (op.shape == cooperativeGrid || op.shape == cooperativeTiledGrid) && !d.tile.fits(op.dims.inner, op.dims.cols) {
 		return grid{}, fmt.Errorf("unsupported cooperative matrix projection %+v", op.dims)
 	}
-	p, err := d.bindPipeline(shared, op.code, op.shape == cooperativeGrid, buffers...)
+	if (op.shape == cooperativeFP16Grid || op.shape == cooperativeFP16NarrowGrid) && !d.tile.fitsFP16(op.dims.inner) {
+		return grid{}, fmt.Errorf("unsupported cooperative FP16 projection %+v", op.dims)
+	}
+	requireFullSubgroups := op.shape == cooperativeGrid || op.shape == cooperativeTiledGrid ||
+		op.shape == cooperativeFP16Grid || op.shape == cooperativeFP16NarrowGrid ||
+		op.shape == flashAttentionCoopGrid || op.shape == normSubgroupGrid
+	p, err := d.bindPipeline(shared, op.code, requireFullSubgroups, buffers...)
 	if err != nil {
 		return grid{}, err
 	}
@@ -92,10 +122,16 @@ type dispatchShape uint8
 const (
 	linearGrid dispatchShape = iota
 	cooperativeGrid
+	cooperativeTiledGrid
+	cooperativeFP16Grid
+	cooperativeFP16NarrowGrid
 	attentionGrid
 	softmaxGrid
 	contextGrid
+	flashAttentionGrid
+	flashAttentionCoopGrid
 	normGrid
+	normSubgroupGrid
 	geluGrid
 	reductionGrid
 )
@@ -108,6 +144,12 @@ func (g *grid) resize(rows uint32) {
 	case cooperativeGrid:
 		tile := g.pipeline.device.tile
 		g.x, g.y, g.z = g.dims.cols/(2*tile.N), (rows+tile.M-1)/tile.M, 1
+	case cooperativeTiledGrid:
+		g.x, g.y, g.z = g.dims.cols/64, (rows+63)/64, 1
+	case cooperativeFP16Grid:
+		g.x, g.y, g.z = (g.dims.cols+63)/64, (rows+63)/64, 1
+	case cooperativeFP16NarrowGrid:
+		g.x, g.y, g.z = (g.dims.cols+63)/64, (rows+31)/32, 1
 	case linearGrid:
 		g.x, g.y, g.z = (g.dims.cols+15)/16, (rows+15)/16, 1
 	case attentionGrid:
@@ -116,7 +158,11 @@ func (g *grid) resize(rows uint32) {
 		g.x, g.y, g.z = rows, heads, 1
 	case contextGrid:
 		g.x, g.y, g.z = (rows+3)/4, heads, 1
-	case normGrid:
+	case flashAttentionGrid:
+		g.x, g.y, g.z = (rows+7)/8, heads, 1
+	case flashAttentionCoopGrid:
+		g.x, g.y, g.z = (rows+31)/32, heads, 1
+	case normGrid, normSubgroupGrid:
 		g.x, g.y, g.z = rows, 1, 1
 	case geluGrid:
 		g.x, g.y, g.z = (g.dims.cols+127)/128, rows, 1
@@ -151,7 +197,35 @@ func packedQuantize(rows, inner, m uint32) operator {
 		[]uint32{rows * inner, 256, packedSize(rows, inner, m)}}
 }
 
+func (tile MatrixTile) fitsTiled(inner, cols uint32) bool {
+	return tile.M == 16 && tile.N == 16 && tile.K == 16 && tile.Subgroup == 32 && inner%32 == 0 && cols%64 == 0
+}
+
+func (tile MatrixTile) fitsFP16(inner uint32) bool {
+	return tile.M == 16 && tile.N == 16 && tile.K == 16 && tile.Subgroup == 32 && inner%32 == 0
+}
+
+func cooperativeFP16Linear(rows, inner, cols uint32) operator {
+	colsPadded := ((cols + 63) / 64) * 64
+	if cols <= hidden {
+		return operator{cooperativeFP16NarrowShader, dimensions{rows, inner, cols}, cooperativeFP16NarrowGrid,
+			[]uint32{rows * inner, colsPadded * inner / 2, cols, rows * cols}}
+	}
+	return operator{cooperativeFP16Shader, dimensions{rows, inner, cols}, cooperativeFP16Grid,
+		[]uint32{rows * inner, colsPadded * inner / 2, cols, rows * cols}}
+}
+
+func cooperativeFP16GeluLinear(rows, inner, cols uint32) operator {
+	colsPadded := ((cols + 63) / 64) * 64
+	return operator{cooperativeFP16GeluShader, dimensions{rows, inner, cols}, cooperativeFP16Grid,
+		[]uint32{rows * inner, colsPadded * inner / 2, 2 * cols, rows * cols}}
+}
+
 func cooperativeLinear(rows, inner, cols uint32, tile MatrixTile) operator {
+	if tile.fitsTiled(inner, cols) {
+		return operator{cooperativeTiledShader, dimensions{rows, inner, cols}, cooperativeTiledGrid,
+			[]uint32{packedSize(rows, inner, tile.M), cols * inner / 2, 2 * cols, rows * cols}}
+	}
 	return operator{cooperativeShader, dimensions{rows, inner, cols}, cooperativeGrid,
 		[]uint32{packedSize(rows, inner, tile.M), cols * inner / 2, 2 * cols, rows * cols}}
 }
@@ -176,6 +250,20 @@ func contextMix(rows uint32) operator {
 		[]uint32{heads * rows * rows, rows * 3 * hidden, rows * hidden}}
 }
 
+func flashAttention(rows uint32) operator {
+	return operator{flashAttentionShader, dimensions{rows: rows}, flashAttentionGrid,
+		[]uint32{rows * 3 * hidden, rows * hidden}}
+}
+
+func (tile MatrixTile) fitsAttention() bool {
+	return tile.M == 16 && tile.N == 16 && tile.K == 16 && tile.Subgroup == 32
+}
+
+func flashAttentionCoop(rows uint32) operator {
+	return operator{flashAttentionCoopShader, dimensions{rows: rows}, flashAttentionCoopGrid,
+		[]uint32{rows * 3 * hidden, rows * hidden}}
+}
+
 // Both post-projection operators update the linear output in place. The
 // projection already added bias; the residual and affine weights are separate.
 func skipNorm(rows uint32) operator {
@@ -183,7 +271,17 @@ func skipNorm(rows uint32) operator {
 		[]uint32{rows * hidden, rows * hidden, hidden, hidden}}
 }
 
+func skipNormSubgroup(rows uint32) operator {
+	return operator{layerNormSubgroupShader, dimensions{rows: rows}, normSubgroupGrid,
+		[]uint32{rows * hidden, rows * hidden, hidden, hidden}}
+}
+
 func gelu(rows, cols uint32) operator {
 	return operator{geluShader, dimensions{rows: rows, cols: cols}, geluGrid,
 		[]uint32{rows * cols, cols}}
+}
+
+func embedNorm(rows uint32, wordWords uint32) operator {
+	return operator{embedShader, dimensions{rows: rows}, normGrid,
+		[]uint32{rows, wordWords, 4*hidden + maxTokens*hidden, rows * hidden}}
 }

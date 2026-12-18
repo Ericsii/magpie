@@ -1,0 +1,114 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#pragma use_vulkan_memory_model
+
+// Shared-memory tiled 64x64x32 cooperative-matrix GEMM for 16x16x16 FP16->FP32 tiles.
+// Four 32-lane subgroups (2x2) each compute a 32x32 output subtile, reusing every
+// global uvec4 load of A and B four times through shared memory.
+layout(local_size_x = 128) in;
+layout(push_constant) uniform Shape { uint rows, inner, cols; } s;
+layout(std430, binding = 0) readonly buffer Input {
+    float scale;
+    layout(offset = 16) uvec4 x4[];
+};
+layout(std430, binding = 1) readonly buffer Weights { uvec4 w4[]; };
+layout(std430, binding = 2) readonly buffer Affine { vec2 scaleBias[]; };
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+
+// Stride 20 uints = 40 float16_t = 80 bytes per 32-half row/col to avoid bank conflicts.
+shared uint sA[64 * 20];
+shared uint sB[64 * 20];
+shared float sC[4 * 16 * 32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint sgM = sg >> 1;
+    uint sgN = sg & 1u;
+
+    uint rowBlock = gl_WorkGroupID.y * 64u;
+    uint colBlock = gl_WorkGroupID.x * 64u;
+    uint inner4 = s.inner >> 3; // uvec4s per row/col (8 halfs per uvec4)
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00, c01, c10, c11;
+    c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    c01 = c00;
+    c10 = c00;
+    c11 = c00;
+
+    uint loadR0 = tid >> 2;          // 0..31
+    uint loadR1 = loadR0 + 32u;      // 32..63
+    uint loadK4 = tid & 3u;          // 0..3 (each is 8 halfs = 4 uints)
+    uint sOff0 = loadR0 * 20u + loadK4 * 4u;
+    uint sOff1 = loadR1 * 20u + loadK4 * 4u;
+
+    bool validR0 = (rowBlock + loadR0) < s.rows;
+    bool validR1 = (rowBlock + loadR1) < s.rows;
+    uint gA0 = (rowBlock + loadR0) * inner4 + loadK4;
+    uint gA1 = (rowBlock + loadR1) * inner4 + loadK4;
+    uint gB0 = (colBlock + loadR0) * inner4 + loadK4;
+    uint gB1 = (colBlock + loadR1) * inner4 + loadK4;
+
+    for (uint k4 = 0u; k4 < inner4; k4 += 4u) {
+        uvec4 a0v = validR0 ? x4[gA0 + k4] : uvec4(0u);
+        uvec4 a1v = validR1 ? x4[gA1 + k4] : uvec4(0u);
+        sA[sOff0 + 0u] = a0v.x; sA[sOff0 + 1u] = a0v.y; sA[sOff0 + 2u] = a0v.z; sA[sOff0 + 3u] = a0v.w;
+        sA[sOff1 + 0u] = a1v.x; sA[sOff1 + 1u] = a1v.y; sA[sOff1 + 2u] = a1v.z; sA[sOff1 + 3u] = a1v.w;
+
+        uvec4 b0v = w4[gB0 + k4];
+        uvec4 b1v = w4[gB1 + k4];
+        sB[sOff0 + 0u] = b0v.x; sB[sOff0 + 1u] = b0v.y; sB[sOff0 + 2u] = b0v.z; sB[sOff0 + 3u] = b0v.w;
+        sB[sOff1 + 0u] = b1v.x; sB[sOff1 + 1u] = b1v.y; sB[sOff1 + 2u] = b1v.z; sB[sOff1 + 3u] = b1v.w;
+
+        barrier();
+
+        for (uint kk = 0u; kk < 2u; ++kk) {
+            uint kOff = kk * 8u;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1;
+            coopMatLoad(a0, sA, (sgM * 32u + 0u)  * 20u + kOff, 20u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(a1, sA, (sgM * 32u + 16u) * 20u + kOff, 20u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, sB, (sgN * 32u + 0u)  * 20u + kOff, 20u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, sB, (sgN * 32u + 16u) * 20u + kOff, 20u, gl_CooperativeMatrixLayoutColumnMajor);
+            c00 = coopMatMulAdd(a0, b0, c00);
+            c01 = coopMatMulAdd(a0, b1, c01);
+            c10 = coopMatMulAdd(a1, b0, c10);
+            c11 = coopMatMulAdd(a1, b1, c11);
+        }
+
+        barrier();
+    }
+
+    uint baseC = sg * 512u;
+    uint outCol = colBlock + sgN * 32u + lane;
+    vec2 sb = scaleBias[outCol];
+    precise float factor = scale * sb.x;
+
+    // Store top 16x32 subtile for this subgroup.
+    coopMatStore(c00, sC, baseC,       32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c01, sC, baseC + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+
+    uint row0 = rowBlock + sgM * 32u;
+    uint n0 = row0 < s.rows ? min(16u, s.rows - row0) : 0u;
+    for (uint r = 0u; r < n0; ++r) {
+        y[(row0 + r) * s.cols + outCol] = sC[baseC + r * 32u + lane] * factor + sb.y;
+    }
+    subgroupMemoryBarrierShared();
+
+    // Store bottom 16x32 subtile for this subgroup.
+    coopMatStore(c10, sC, baseC,       32u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(c11, sC, baseC + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+
+    uint row1 = row0 + 16u;
+    uint n1 = row1 < s.rows ? min(16u, s.rows - row1) : 0u;
+    for (uint r = 0u; r < n1; ++r) {
+        y[(row1 + r) * s.cols + outCol] = sC[baseC + r * 32u + lane] * factor + sb.y;
+    }
+}

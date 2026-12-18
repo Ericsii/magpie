@@ -1,0 +1,41 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Subgroup-accelerated residual add + LayerNorm (384-wide rows).
+// Four 32-lane subgroups reduce via subgroupAdd + a single 4-element shared step,
+// replacing 14 workgroup barriers per row with just 2.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer Projection { float x[]; };
+layout(std430, binding = 1) readonly buffer Residual { float residual[]; };
+layout(std430, binding = 2) readonly buffer Gamma { float scale[]; };
+layout(std430, binding = 3) readonly buffer Beta { float bias[]; };
+shared float sgSums[4];
+
+float reduceSum(float value) {
+    float s = subgroupAdd(value);
+    if (gl_SubgroupInvocationID == 0u) {
+        sgSums[gl_SubgroupID] = s;
+    }
+    barrier();
+    float total = sgSums[0] + sgSums[1] + sgSums[2] + sgSums[3];
+    barrier();
+    return total;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 384u;
+    float offset = x[base] + residual[base];
+    vec3 v;
+    for (uint j = 0u; j < 3u; ++j) {
+        uint i = base + lane + j * 128u;
+        v[j] = (x[i] + residual[i]) - offset;
+    }
+    v -= reduceSum(v.x + v.y + v.z) / 384.0;
+    float variance = reduceSum(dot(v, v)) / 384.0;
+    v *= inversesqrt(variance + 1e-12);
+    for (uint j = 0u; j < 3u; ++j) {
+        uint c = lane + j * 128u;
+        x[base + c] = v[j] * scale[c] + bias[c];
+    }
+}

@@ -29,6 +29,8 @@ type Model struct {
 	d                    *device
 	buffers              []*buffer
 	input, state, output *buffer
+	ids                  *buffer
+	vocab                int
 	steps                []grid
 	cmd                  *command
 	rows                 int
@@ -177,6 +179,75 @@ func (b *builder) flush() {
 	b.used, b.pending = 0, b.pending[:0]
 }
 
+func (b *builder) uploadBytes(raw []uint8) *buffer {
+	if b.err != nil {
+		return nil
+	}
+	words := len(raw) / 4
+	b.flush()
+	dst := b.alloc(words, storageUsage|transferDst, deviceLocal)
+	if dst == nil {
+		return nil
+	}
+	d := b.m.d
+	chunkWords := b.staging.elements
+	for off := 0; off < words && b.err == nil; off += chunkWords {
+		n := min(chunkWords, words-off)
+		dstBytes := unsafe.Slice((*byte)(unsafe.Pointer(&b.staging.data[0])), n*4)
+		copy(dstBytes, raw[off*4:(off+n)*4])
+		region := bufferCopy{dstOffset: uint64(off) * 4, size: uint64(n) * 4}
+		cmd, err := d.record(func(h commandHandle) {
+			copyBuffer(d.vkCmdCopyBuffer, h, b.staging.handle, dst.handle, &region)
+			d.afterCopy(h)
+		})
+		if err != nil {
+			b.err = err
+			return nil
+		}
+		b.err = cmd.run()
+		cmd.close()
+	}
+	return dst
+}
+
+func (b *builder) addEmbedding(e Embedding, state *buffer) {
+	if b.err != nil || len(e.Word) == 0 {
+		return
+	}
+	if len(e.Word)%hidden != 0 || len(e.WordScale) != hidden || len(e.WordZero) != hidden ||
+		len(e.Type) < hidden || len(e.Gamma) != hidden || len(e.Beta) != hidden || len(e.PosIDs) < maxTokens {
+		b.err = errors.New("Vulkan: invalid embedding tables")
+		return
+	}
+	b.m.vocab = len(e.Word) / hidden
+	b.m.ids = b.alloc(maxTokens, storageUsage, mapped)
+	wordBuf := b.uploadBytes(e.Word)
+	tblWords := 4*hidden + maxTokens*hidden
+	tblBuf, tbl := b.weight(tblWords)
+	if b.err != nil {
+		return
+	}
+	copy(tbl[0:hidden], e.WordScale)
+	for i, zp := range e.WordZero {
+		tbl[hidden+i] = float32(zp)
+	}
+	copy(tbl[2*hidden:3*hidden], e.Gamma)
+	copy(tbl[3*hidden:4*hidden], e.Beta)
+	for t := range maxTokens {
+		posOff := int(e.PosIDs[t]) * hidden
+		if posOff < 0 || posOff+hidden > len(e.Pos) {
+			b.err = errors.New("Vulkan: position id out of range")
+			return
+		}
+		dst := tbl[4*hidden+t*hidden : 4*hidden+(t+1)*hidden]
+		pos := e.Pos[posOff : posOff+hidden]
+		for i := range hidden {
+			dst[i] = pos[i] + e.Type[i]
+		}
+	}
+	b.add(embedNorm(maxTokens, uint32(len(e.Word)/4)), b.m.ids, wordBuf, tblBuf, state)
+}
+
 func (b *builder) vector(x []float32, n int) *buffer {
 	if b.err != nil {
 		return nil
@@ -256,6 +327,96 @@ func packColumns(dst []float32, w Matrix, k int) {
 	}
 }
 
+func float32ToHalf(f float32) uint16 {
+	bits := math.Float32bits(f)
+	sign := uint16((bits >> 16) & 0x8000)
+	exp := int((bits >> 23) & 0xff)
+	mant := bits & 0x7fffff
+	if exp == 0xff {
+		if mant != 0 {
+			return sign | 0x7e00
+		}
+		return sign | 0x7c00
+	}
+	exp -= 112
+	if exp <= 0 {
+		if exp < -10 {
+			return sign
+		}
+		mant |= 0x800000
+		shift := uint(14 - exp)
+		half := mant >> shift
+		roundBit := uint32(1) << (shift - 1)
+		rem := mant & ((roundBit << 1) - 1)
+		if rem > roundBit || (rem == roundBit && (half&1) != 0) {
+			half++
+		}
+		return sign | uint16(half)
+	}
+	if exp >= 31 {
+		return sign | 0x7bff
+	}
+	half := (uint32(exp) << 10) | (mant >> 13)
+	rem := mant & 0x1fff
+	if rem > 0x1000 || (rem == 0x1000 && (half&1) != 0) {
+		half++
+	}
+	return sign | uint16(half)
+}
+
+// Pre-dequantize INT8 columns to FP16, padding column count to a multiple of 64.
+func packColumnsFP16(dst []float32, w Matrix, k, nPadded int) {
+	halves := unsafe.Slice((*uint16)(unsafe.Pointer(&dst[0])), len(dst)*2)
+	clear(halves)
+	for c, zp := range w.Zero {
+		scale := w.Scale[c]
+		for j, v := range w.Values[c*k:][:k] {
+			halves[c*k+j] = float32ToHalf(float32(int32(v)-zp) * scale)
+		}
+	}
+}
+
+func (b *builder) projectFP16(x, out *buffer, w Matrix, k, n int) {
+	if b.err != nil {
+		return
+	}
+	if len(w.Values) != k*n || len(w.Scale) != n || len(w.Zero) != n || len(w.Bias) != n {
+		b.err = fmt.Errorf("Vulkan: invalid %dx%d projection", k, n)
+		return
+	}
+	nPadded := ((n + 63) / 64) * 64
+	weights, data := b.weight(k * nPadded / 2)
+	if b.err != nil {
+		return
+	}
+	packColumnsFP16(data, w, k, nPadded)
+	b.add(cooperativeFP16Linear(maxTokens, uint32(k), uint32(n)), x, weights, b.vector(w.Bias, n), out)
+}
+
+func (b *builder) projectFP16Gelu(x, out *buffer, w Matrix, smooth []float32, k, n int) {
+	if b.err != nil {
+		return
+	}
+	if len(w.Values) != k*n || len(w.Scale) != n || len(w.Zero) != n || len(w.Bias) != n || len(smooth) != n {
+		b.err = fmt.Errorf("Vulkan: invalid %dx%d fused GELU projection", k, n)
+		return
+	}
+	nPadded := ((n + 63) / 64) * 64
+	weights, data := b.weight(k * nPadded / 2)
+	if b.err != nil {
+		return
+	}
+	packColumnsFP16(data, w, k, nPadded)
+	bsBuf, bs := b.weight(2 * n)
+	if b.err != nil {
+		return
+	}
+	for j := range n {
+		bs[2*j], bs[2*j+1] = w.Bias[j], smooth[j]
+	}
+	b.add(cooperativeFP16GeluLinear(maxTokens, uint32(k), uint32(n)), x, weights, bsBuf, out)
+}
+
 func (b *builder) projectPacked(x, out *buffer, w Matrix, k, n int, tile MatrixTile) {
 	weights, data := b.weight(k * n / 2)
 	if b.err != nil {
@@ -284,38 +445,60 @@ func (m *Model) build(w *Weights) error {
 	}
 	defer staging.close()
 	b.staging = staging
-	b.ranges = b.scratch(256)
-	words := maxTokens*intermediate + 1
-	if m.Cooperative.M != 0 {
-		// The smaller classifier still consumes the generic FP32 representation.
-		words = max(maxTokens*hidden+1, int(packedSize(maxTokens, intermediate, m.Cooperative.M)))
+	useFP16 := m.Cooperative.fitsFP16(hidden) && m.Cooperative.fitsFP16(intermediate)
+	if !useFP16 {
+		b.ranges = b.scratch(256)
+		words := maxTokens*intermediate + 1
+		if m.Cooperative.M != 0 {
+			// The smaller classifier still consumes the generic FP32 representation.
+			words = max(maxTokens*hidden+1, int(packedSize(maxTokens, intermediate, m.Cooperative.M)))
+		}
+		b.quantized = b.scratch(words)
 	}
-	b.quantized = b.scratch(words)
-	m.input = b.alloc(maxTokens*hidden, transferSrc, mapped)
+	project := func(x, out *buffer, mat Matrix, k, n int) {
+		if useFP16 {
+			b.projectFP16(x, out, mat, k, n)
+		} else {
+			b.project(x, out, mat, k, n)
+		}
+	}
+	if len(w.Embedding.Word) == 0 {
+		m.input = b.alloc(maxTokens*hidden, transferSrc, mapped)
+	}
 	m.state = b.alloc(maxTokens*hidden, storageUsage|transferDst, deviceLocal)
 	m.output = b.alloc(maxTokens*classes, storageUsage, mapped)
+	b.addEmbedding(w.Embedding, m.state)
 	// Both residual paths need their input until normalization. The wider
 	// workspace holds QKV, then the up projection after attention has read V.
 	wide := b.scratch(maxTokens * intermediate)
-	scores := b.scratch(heads * maxTokens * maxTokens)
 	ctx, projected := b.scratch(maxTokens*hidden), b.scratch(maxTokens*hidden)
+	normOp := skipNorm(maxTokens)
+	if m.Cooperative.fitsAttention() {
+		normOp = skipNormSubgroup(maxTokens)
+	}
 	for j := range w.Layers {
 		l := &w.Layers[j]
-		b.project(m.state, wide, l.QKV, hidden, 3*hidden)
-		b.add(attention(maxTokens), wide, scores)
-		b.add(softmax(maxTokens), scores)
-		b.add(contextMix(maxTokens), scores, wide, ctx)
-		b.project(ctx, projected, l.Attention, hidden, hidden)
-		b.add(skipNorm(maxTokens), projected, m.state, b.vector(l.Gamma1, hidden), b.vector(l.Beta1, hidden))
-		b.project(projected, wide, l.Up, hidden, intermediate)
-		b.add(gelu(maxTokens, intermediate), wide, b.vector(l.Smooth, intermediate))
-		b.project(wide, m.state, l.Down, intermediate, hidden)
-		b.add(skipNorm(maxTokens), m.state, projected, b.vector(l.Gamma2, hidden), b.vector(l.Beta2, hidden))
+		project(m.state, wide, l.QKV, hidden, 3*hidden)
+		if m.Cooperative.fitsAttention() {
+			b.add(flashAttentionCoop(maxTokens), wide, ctx)
+		} else {
+			b.add(flashAttention(maxTokens), wide, ctx)
+		}
+		project(ctx, projected, l.Attention, hidden, hidden)
+		b.add(normOp, projected, m.state, b.vector(l.Gamma1, hidden), b.vector(l.Beta1, hidden))
+		if useFP16 {
+			b.projectFP16Gelu(projected, wide, l.Up, l.Smooth, hidden, intermediate)
+		} else {
+			project(projected, wide, l.Up, hidden, intermediate)
+			b.add(gelu(maxTokens, intermediate), wide, b.vector(l.Smooth, intermediate))
+		}
+		project(wide, m.state, l.Down, intermediate, hidden)
+		b.add(normOp, m.state, projected, b.vector(l.Gamma2, hidden), b.vector(l.Beta2, hidden))
 		if b.err != nil {
 			return fmt.Errorf("Vulkan layer %d: %w", j, b.err)
 		}
 	}
-	b.project(m.state, m.output, w.Classifier, hidden, classes)
+	project(m.state, m.output, w.Classifier, hidden, classes)
 	b.flush()
 	return b.err
 }
@@ -339,6 +522,41 @@ func (m *Model) record(n int) error {
 	}
 	m.cmd, m.rows = cmd, n
 	return nil
+}
+
+// RunIDs evaluates embeddings, encoder and classifier directly on GPU for one unpadded window.
+func (m *Model) RunIDs(ids []int) ([]float32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.vk == nil {
+		return nil, ErrClosed
+	}
+	if m.failure != nil {
+		return nil, m.failure
+	}
+	n := len(ids)
+	if n < 1 || n > maxTokens {
+		return nil, fmt.Errorf("Vulkan: invalid window length %d", n)
+	}
+	if m.ids == nil {
+		return nil, errors.New("Vulkan: GPU embeddings not configured")
+	}
+	dst := unsafe.Slice((*uint32)(unsafe.Pointer(&m.ids.data[0])), n)
+	for i, id := range ids {
+		if id < 0 || id >= m.vocab {
+			return nil, fmt.Errorf("Vulkan: token id %d out of range [0,%d)", id, m.vocab)
+		}
+		dst[i] = uint32(id)
+	}
+	if err := m.record(n); err != nil {
+		m.failure = err
+		return nil, err
+	}
+	if err := m.cmd.run(); err != nil {
+		m.failure = err
+		return nil, err
+	}
+	return slices.Clone(m.output.data[:n*classes]), nil
 }
 
 // Run evaluates the encoder and classifier for one unpadded window. embed
@@ -397,7 +615,7 @@ func (m *Model) releaseDevice() {
 	for _, b := range m.buffers {
 		b.close()
 	}
-	m.buffers, m.input, m.state, m.output = nil, nil, nil, nil
+	m.buffers, m.input, m.state, m.output, m.ids, m.vocab = nil, nil, nil, nil, nil, 0
 	if m.d != nil {
 		m.d.close()
 		m.d = nil

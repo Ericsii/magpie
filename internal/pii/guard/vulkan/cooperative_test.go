@@ -252,7 +252,7 @@ func compareProjection(t *testing.T, d *device, rows, k, n int) {
 		if b.err != nil {
 			t.Fatal(b.err)
 		}
-		if (m.steps[2].shape == cooperativeGrid) != (i == 1) {
+		if (m.steps[2].shape == cooperativeGrid || m.steps[2].shape == cooperativeTiledGrid) != (i == 1) {
 			t.Fatal("projection silently changed mode")
 		}
 		copy(input.data, x)

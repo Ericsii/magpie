@@ -17,8 +17,22 @@ type Layer struct {
 	Gamma1, Beta1, Gamma2, Beta2, Smooth []float32
 }
 
+// Embedding holds the quantized word table, position and type embeddings,
+// and initial layer normalization so embeddings can run directly on GPU.
+type Embedding struct {
+	Word      []uint8
+	WordScale []float32
+	WordZero  []int32
+	Pos       []float32
+	PosIDs    []int64
+	Type      []float32
+	Gamma     []float32
+	Beta      []float32
+}
+
 // Weights borrows the downloaded model's arrays only for the duration of Open.
 type Weights struct {
+	Embedding  Embedding
 	Layers     [12]Layer
 	Classifier Matrix
 }

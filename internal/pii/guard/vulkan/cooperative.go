@@ -155,7 +155,8 @@ func (i *instance) cooperativeTile(pd physicalDevice, version uint32) MatrixTile
 	pins.Pin(stages)
 	props := properties2{sType: 1000059001, next: stages}
 	queryPhysicalDevice(i.vkGetPhysicalDeviceProperties2, pd, unsafe.Pointer(&props))
-	if stages.stages&sub.stages&computeStage == 0 {
+	const subgroupArithmeticAndShuffle = 0x4 | 0x8
+	if stages.stages&sub.stages&computeStage == 0 || sub.operations&subgroupArithmeticAndShuffle != subgroupArithmeticAndShuffle {
 		return MatrixTile{}
 	}
 	if enumerateMatrices(matrices, pd, &n, nil) != 0 || n == 0 {

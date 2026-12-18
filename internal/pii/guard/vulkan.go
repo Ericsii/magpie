@@ -33,7 +33,14 @@ func openVulkan(dir string, nt *net, check func(*vulkan.Model) error) (*vulkan.M
 	matrix := func(q *qmat, bias []float32) vulkan.Matrix {
 		return vulkan.Matrix{Values: q.w, Scale: q.scale, Zero: q.zp, Bias: bias}
 	}
-	w := vulkan.Weights{Classifier: matrix(&nt.cls, nt.clsBias)}
+	w := vulkan.Weights{
+		Embedding: vulkan.Embedding{
+			Word: nt.word, WordScale: nt.wordScale, WordZero: nt.wordZP,
+			Pos: nt.pos, PosIDs: nt.posIDs, Type: nt.typ,
+			Gamma: nt.embLNw, Beta: nt.embLNb,
+		},
+		Classifier: matrix(&nt.cls, nt.clsBias),
+	}
 	for i := range nt.layers {
 		l := &nt.layers[i]
 		w.Layers[i] = vulkan.Layer{
@@ -49,7 +56,7 @@ func openVulkan(dir string, nt *net, check func(*vulkan.Model) error) (*vulkan.M
 var vulkanRead = (*Model).vulkanLogits
 
 func (m *Model) vulkanLogits(ids []int) ([]float32, error) {
-	return m.vk.Run(len(ids), func(x []float32) { m.net.embedIn(x, ids) })
+	return m.vk.RunIDs(ids)
 }
 
 // Reject incomplete and non-finite scores before indexing them, even if
