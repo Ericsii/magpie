@@ -70,8 +70,14 @@ static void barrier(uintptr_t fn, uintptr_t cmd, uint32_t src, uint32_t dst, con
 	((void (*)(void *, uint32_t, uint32_t, uint32_t, uint32_t, const void *, uint32_t, const void *, uint32_t, const void *))fn)(
 		(void *)cmd, src, dst, 0, 1, info, 0, NULL, 0, NULL);
 }
-static int32_t submit(uintptr_t fn, uintptr_t queue, const void *info) {
-	return ((int32_t (*)(void *, uint32_t, const void *, void *))fn)((void *)queue, 1, info, NULL);
+static int32_t submit(uintptr_t fn, uintptr_t queue, const void *info, uintptr_t fence) {
+	return ((int32_t (*)(void *, uint32_t, const void *, void *))fn)((void *)queue, 1, info, (void *)fence);
+}
+static int32_t waitForFence(uintptr_t fn, uintptr_t d, const void *fence) {
+	return ((int32_t (*)(void *, uint32_t, const void *, uint32_t, uint64_t))fn)((void *)d, 1, fence, 1, UINT64_MAX);
+}
+static int32_t resetForFence(uintptr_t fn, uintptr_t d, const void *fence) {
+	return ((int32_t (*)(void *, uint32_t, const void *))fn)((void *)d, 1, fence);
 }
 static int32_t finish(uintptr_t fn, uintptr_t h) {
 	return ((int32_t (*)(void *))fn)((void *)h);
@@ -175,10 +181,14 @@ func endCommand(fn uintptr, cmd commandHandle) int32 {
 	return int32(C.finish(C.uintptr_t(fn), C.uintptr_t(cmd)))
 }
 
-func queueSubmit(fn uintptr, queue queueHandle, info *submitInfo) int32 {
-	return int32(C.submit(C.uintptr_t(fn), C.uintptr_t(queue), unsafe.Pointer(info)))
+func queueSubmit(fn uintptr, queue queueHandle, info *submitInfo, fence uintptr) int32 {
+	return int32(C.submit(C.uintptr_t(fn), C.uintptr_t(queue), unsafe.Pointer(info), C.uintptr_t(fence)))
 }
 
-func queueWaitIdle(fn uintptr, queue queueHandle) int32 {
-	return int32(C.finish(C.uintptr_t(fn), C.uintptr_t(queue)))
+func waitFence(fn uintptr, d deviceHandle, fence *uintptr) int32 {
+	return int32(C.waitForFence(C.uintptr_t(fn), C.uintptr_t(d), unsafe.Pointer(fence)))
+}
+
+func resetFence(fn uintptr, d deviceHandle, fence *uintptr) int32 {
+	return int32(C.resetForFence(C.uintptr_t(fn), C.uintptr_t(d), unsafe.Pointer(fence)))
 }

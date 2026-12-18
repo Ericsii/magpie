@@ -19,6 +19,12 @@ const (
 //go:embed shader/matmul.spv
 var matmulShader []byte
 
+//go:embed shader/matmul_generic_64.spv
+var matmulGenericTiledShader []byte
+
+//go:embed shader/matmul_generic_64_gelu.spv
+var matmulGenericGeluShader []byte
+
 //go:embed shader/range.spv
 var rangeShader []byte
 
@@ -42,6 +48,9 @@ var cooperativeFP16GeluShader []byte
 
 //go:embed shader/matmul_fp16_32x64.spv
 var cooperativeFP16NarrowShader []byte
+
+//go:embed shader/matmul_fp16_32x64_f32out.spv
+var cooperativeFP16ClassifierShader []byte
 
 //go:embed shader/quantized.spv
 var quantizedShader []byte
@@ -67,11 +76,17 @@ var layerNormShader []byte
 //go:embed shader/layernorm_sg.spv
 var layerNormSubgroupShader []byte
 
+//go:embed shader/layernorm_sg_fp16.spv
+var layerNormSubgroupFP16Shader []byte
+
 //go:embed shader/gelu.spv
 var geluShader []byte
 
 //go:embed shader/embed.spv
 var embedShader []byte
+
+//go:embed shader/embed_fp16.spv
+var embedFP16Shader []byte
 
 // An operator describes one dispatch. bind validates the live range of
 // every binding and gives the caller a pipeline to close after use.
@@ -121,6 +136,7 @@ type dispatchShape uint8
 
 const (
 	linearGrid dispatchShape = iota
+	genericTiledGrid
 	cooperativeGrid
 	cooperativeTiledGrid
 	cooperativeFP16Grid
@@ -152,6 +168,8 @@ func (g *grid) resize(rows uint32) {
 		g.x, g.y, g.z = (g.dims.cols+63)/64, (rows+31)/32, 1
 	case linearGrid:
 		g.x, g.y, g.z = (g.dims.cols+15)/16, (rows+15)/16, 1
+	case genericTiledGrid:
+		g.x, g.y, g.z = (g.dims.cols+63)/64, (rows+63)/64, 1
 	case attentionGrid:
 		g.x, g.y, g.z = (rows+15)/16, (rows+7)/8, heads
 	case softmaxGrid:
@@ -159,7 +177,7 @@ func (g *grid) resize(rows uint32) {
 	case contextGrid:
 		g.x, g.y, g.z = (rows+3)/4, heads, 1
 	case flashAttentionGrid:
-		g.x, g.y, g.z = (rows+7)/8, heads, 1
+		g.x, g.y, g.z = (rows+15)/16, heads, 1
 	case flashAttentionCoopGrid:
 		g.x, g.y, g.z = (rows+31)/32, heads, 1
 	case normGrid, normSubgroupGrid:
@@ -173,6 +191,16 @@ func (g *grid) resize(rows uint32) {
 func linear(rows, inner, cols uint32) operator {
 	return operator{matmulShader, dimensions{rows, inner, cols}, linearGrid,
 		[]uint32{rows * inner, cols * inner, cols, rows * cols}}
+}
+
+func genericTiledLinear(rows, inner, cols uint32) operator {
+	return operator{matmulGenericTiledShader, dimensions{rows, inner, cols}, genericTiledGrid,
+		[]uint32{rows * inner, cols * inner, cols, rows * cols}}
+}
+
+func genericTiledGeluLinear(rows, inner, cols uint32) operator {
+	return operator{matmulGenericGeluShader, dimensions{rows, inner, cols}, genericTiledGrid,
+		[]uint32{rows * inner, cols * inner, 2 * cols, rows * cols}}
 }
 
 func activationRange(rows, inner uint32) operator {
@@ -209,16 +237,22 @@ func cooperativeFP16Linear(rows, inner, cols uint32) operator {
 	colsPadded := ((cols + 63) / 64) * 64
 	if cols <= hidden {
 		return operator{cooperativeFP16NarrowShader, dimensions{rows, inner, cols}, cooperativeFP16NarrowGrid,
-			[]uint32{rows * inner, colsPadded * inner / 2, cols, rows * cols}}
+			[]uint32{rows * inner / 2, colsPadded * inner / 2, cols, rows * cols / 2}}
 	}
 	return operator{cooperativeFP16Shader, dimensions{rows, inner, cols}, cooperativeFP16Grid,
-		[]uint32{rows * inner, colsPadded * inner / 2, cols, rows * cols}}
+		[]uint32{rows * inner / 2, colsPadded * inner / 2, cols, rows * cols / 2}}
+}
+
+func cooperativeFP16Classifier(rows, inner, cols uint32) operator {
+	colsPadded := ((cols + 63) / 64) * 64
+	return operator{cooperativeFP16ClassifierShader, dimensions{rows, inner, cols}, cooperativeFP16NarrowGrid,
+		[]uint32{rows * inner / 2, colsPadded * inner / 2, cols, rows * cols}}
 }
 
 func cooperativeFP16GeluLinear(rows, inner, cols uint32) operator {
 	colsPadded := ((cols + 63) / 64) * 64
 	return operator{cooperativeFP16GeluShader, dimensions{rows, inner, cols}, cooperativeFP16Grid,
-		[]uint32{rows * inner, colsPadded * inner / 2, 2 * cols, rows * cols}}
+		[]uint32{rows * inner / 2, colsPadded * inner / 2, 2 * cols, rows * cols / 2}}
 }
 
 func cooperativeLinear(rows, inner, cols uint32, tile MatrixTile) operator {
@@ -261,7 +295,7 @@ func (tile MatrixTile) fitsAttention() bool {
 
 func flashAttentionCoop(rows uint32) operator {
 	return operator{flashAttentionCoopShader, dimensions{rows: rows}, flashAttentionCoopGrid,
-		[]uint32{rows * 3 * hidden, rows * hidden}}
+		[]uint32{rows * 3 * hidden / 2, rows * hidden / 2}}
 }
 
 // Both post-projection operators update the linear output in place. The
@@ -276,6 +310,11 @@ func skipNormSubgroup(rows uint32) operator {
 		[]uint32{rows * hidden, rows * hidden, hidden, hidden}}
 }
 
+func skipNormSubgroupFP16(rows uint32) operator {
+	return operator{layerNormSubgroupFP16Shader, dimensions{rows: rows}, normSubgroupGrid,
+		[]uint32{rows * hidden / 2, rows * hidden / 2, hidden, hidden}}
+}
+
 func gelu(rows, cols uint32) operator {
 	return operator{geluShader, dimensions{rows: rows, cols: cols}, geluGrid,
 		[]uint32{rows * cols, cols}}
@@ -284,4 +323,9 @@ func gelu(rows, cols uint32) operator {
 func embedNorm(rows uint32, wordWords uint32) operator {
 	return operator{embedShader, dimensions{rows: rows}, normGrid,
 		[]uint32{rows, wordWords, 4*hidden + maxTokens*hidden, rows * hidden}}
+}
+
+func embedNormFP16(rows uint32, wordWords uint32) operator {
+	return operator{embedFP16Shader, dimensions{rows: rows}, normSubgroupGrid,
+		[]uint32{rows, wordWords, 4*hidden + maxTokens*hidden, rows * hidden / 2}}
 }

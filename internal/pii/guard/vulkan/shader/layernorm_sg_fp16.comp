@@ -1,0 +1,47 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Subgroup-accelerated residual add + LayerNorm on packed FP16 buffers (384-wide rows = 192 uints).
+// Two 32-lane subgroups (64 threads) each process 3 half2 pairs (6 elements) per thread in FP32.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Projection { uint x2[]; };
+layout(std430, binding = 1) readonly buffer Residual { uint residual2[]; };
+layout(std430, binding = 2) readonly buffer Gamma { float scale[]; };
+layout(std430, binding = 3) readonly buffer Beta { float bias[]; };
+shared float sgSums[2];
+
+float reduceSum(float value) {
+    float s = subgroupAdd(value);
+    if (gl_SubgroupInvocationID == 0u) {
+        sgSums[gl_SubgroupID] = s;
+    }
+    barrier();
+    float total = sgSums[0] + sgSums[1];
+    barrier();
+    return total;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint base2 = gl_WorkGroupID.x * 192u;
+    vec2 first = unpackHalf2x16(x2[base2]) + unpackHalf2x16(residual2[base2]);
+    float offset = first.x;
+
+    vec2 v0 = (unpackHalf2x16(x2[base2 + lane])        + unpackHalf2x16(residual2[base2 + lane]))        - offset;
+    vec2 v1 = (unpackHalf2x16(x2[base2 + lane + 64u])  + unpackHalf2x16(residual2[base2 + lane + 64u]))  - offset;
+    vec2 v2 = (unpackHalf2x16(x2[base2 + lane + 128u]) + unpackHalf2x16(residual2[base2 + lane + 128u])) - offset;
+
+    float mean = reduceSum((v0.x + v0.y) + (v1.x + v1.y) + (v2.x + v2.y)) / 384.0;
+    v0 -= mean; v1 -= mean; v2 -= mean;
+
+    float variance = reduceSum(dot(v0, v0) + dot(v1, v1) + dot(v2, v2)) / 384.0;
+    float inv = inversesqrt(variance + 1e-12);
+    v0 *= inv; v1 *= inv; v2 *= inv;
+
+    uint c0 = lane * 2u;
+    uint c1 = (lane + 64u) * 2u;
+    uint c2 = (lane + 128u) * 2u;
+    x2[base2 + lane]        = packHalf2x16(vec2(v0.x * scale[c0] + bias[c0], v0.y * scale[c0 + 1u] + bias[c0 + 1u]));
+    x2[base2 + lane + 64u]  = packHalf2x16(vec2(v1.x * scale[c1] + bias[c1], v1.y * scale[c1 + 1u] + bias[c1 + 1u]));
+    x2[base2 + lane + 128u] = packHalf2x16(vec2(v2.x * scale[c2] + bias[c2], v2.y * scale[c2 + 1u] + bias[c2 + 1u]));
+}

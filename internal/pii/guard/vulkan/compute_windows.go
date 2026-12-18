@@ -113,12 +113,18 @@ func endCommand(fn uintptr, cmd commandHandle) int32 {
 	return int32(r)
 }
 
-func queueSubmit(fn uintptr, queue queueHandle, info *submitInfo) int32 {
-	r, _, _ := syscall.SyscallN(fn, uintptr(queue), 1, uintptr(unsafe.Pointer(info)), 0)
+func queueSubmit(fn uintptr, queue queueHandle, info *submitInfo, fence uintptr) int32 {
+	r, _, _ := syscall.SyscallN(fn, uintptr(queue), 1, uintptr(unsafe.Pointer(info)), fence)
 	return int32(r)
 }
 
-func queueWaitIdle(fn uintptr, queue queueHandle) int32 {
-	r, _, _ := syscall.SyscallN(fn, uintptr(queue))
+func waitFence(fn uintptr, d deviceHandle, fence *uintptr) int32 {
+	const timeoutMax = ^uintptr(0)
+	r, _, _ := syscall.SyscallN(fn, uintptr(d), 1, uintptr(unsafe.Pointer(fence)), 1, timeoutMax)
+	return int32(r)
+}
+
+func resetFence(fn uintptr, d deviceHandle, fence *uintptr) int32 {
+	r, _, _ := syscall.SyscallN(fn, uintptr(d), 1, uintptr(unsafe.Pointer(fence)))
 	return int32(r)
 }

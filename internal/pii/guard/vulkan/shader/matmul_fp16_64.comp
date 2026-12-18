@@ -5,23 +5,23 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #pragma use_vulkan_memory_model
 
-// Shared-memory tiled 64x64x32 cooperative-matrix GEMM reading FP32 activations directly
-// (converting to FP16 on the fly into shared memory) and pre-dequantized FP16 weights.
-// Eliminates DynamicQuantizeLinear (range + quantize) dispatches and barriers.
+// Shared-memory tiled 64x64x32 cooperative-matrix GEMM with full FP16 storage (input & output).
+// Direct 128-bit uvec4 loads for both A and B (8 halfs per load, zero conversion overhead),
+// FP32 Tensor Core accumulation, and packed FP16 output (optionally fused with GELU * smooth).
 layout(local_size_x = 128) in;
 layout(push_constant) uniform Shape { uint rows, inner, cols; } s;
-layout(std430, binding = 0) readonly buffer Input { vec4 x4[]; };
+layout(std430, binding = 0) readonly buffer Input { uvec4 x4[]; };
 layout(std430, binding = 1) readonly buffer Weights { uvec4 w4[]; };
 #ifdef FUSE_GELU
 layout(std430, binding = 2) readonly buffer BiasSmooth { vec2 biasSmooth[]; };
 #else
 layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
 #endif
-layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+layout(std430, binding = 3) writeonly buffer Output { uint y2[]; };
 
-// Stride 20 uints = 40 float16_t = 80 bytes per 32-half row/col to avoid bank conflicts.
 shared uint sA[64 * 20];
 shared uint sB[64 * 20];
 shared float sC[4 * 16 * 32];
@@ -35,8 +35,7 @@ void main() {
 
     uint rowBlock = gl_WorkGroupID.y * 64u;
     uint colBlock = gl_WorkGroupID.x * 64u;
-    uint inner8 = s.inner >> 3; // uvec4s (8 halfs) per column of W
-    uint inner4 = s.inner >> 2; // vec4s (4 floats) per row of X
+    uint inner8 = s.inner >> 3; // uvec4s (8 halfs) per row of X and per column of W
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00, c01, c10, c11;
     c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -46,32 +45,22 @@ void main() {
 
     uint loadR0 = tid >> 2;          // 0..31
     uint loadR1 = loadR0 + 32u;      // 32..63
-    uint loadK8 = tid & 3u;          // 0..3 (each is 8 elements = 4 uints = 2 vec4s)
+    uint loadK8 = tid & 3u;          // 0..3 (each uvec4 = 8 halfs = 4 uints)
     uint sOff0 = loadR0 * 20u + loadK8 * 4u;
     uint sOff1 = loadR1 * 20u + loadK8 * 4u;
 
     bool validR0 = (rowBlock + loadR0) < s.rows;
     bool validR1 = (rowBlock + loadR1) < s.rows;
-    uint gA0 = (rowBlock + loadR0) * inner4 + loadK8 * 2u;
-    uint gA1 = (rowBlock + loadR1) * inner4 + loadK8 * 2u;
+    uint gA0 = (rowBlock + loadR0) * inner8 + loadK8;
+    uint gA1 = (rowBlock + loadR1) * inner8 + loadK8;
     uint gB0 = (colBlock + loadR0) * inner8 + loadK8;
     uint gB1 = (colBlock + loadR1) * inner8 + loadK8;
 
     for (uint k8 = 0u; k8 < inner8; k8 += 4u) {
-        uint k4 = k8 << 1;
-        vec4 a0Lo = validR0 ? x4[gA0 + k4 + 0u] : vec4(0.0);
-        vec4 a0Hi = validR0 ? x4[gA0 + k4 + 1u] : vec4(0.0);
-        sA[sOff0 + 0u] = packHalf2x16(a0Lo.xy);
-        sA[sOff0 + 1u] = packHalf2x16(a0Lo.zw);
-        sA[sOff0 + 2u] = packHalf2x16(a0Hi.xy);
-        sA[sOff0 + 3u] = packHalf2x16(a0Hi.zw);
-
-        vec4 a1Lo = validR1 ? x4[gA1 + k4 + 0u] : vec4(0.0);
-        vec4 a1Hi = validR1 ? x4[gA1 + k4 + 1u] : vec4(0.0);
-        sA[sOff1 + 0u] = packHalf2x16(a1Lo.xy);
-        sA[sOff1 + 1u] = packHalf2x16(a1Lo.zw);
-        sA[sOff1 + 2u] = packHalf2x16(a1Hi.xy);
-        sA[sOff1 + 3u] = packHalf2x16(a1Hi.zw);
+        uvec4 a0v = validR0 ? x4[gA0 + k8] : uvec4(0u);
+        uvec4 a1v = validR1 ? x4[gA1 + k8] : uvec4(0u);
+        sA[sOff0 + 0u] = a0v.x; sA[sOff0 + 1u] = a0v.y; sA[sOff0 + 2u] = a0v.z; sA[sOff0 + 3u] = a0v.w;
+        sA[sOff1 + 0u] = a1v.x; sA[sOff1 + 1u] = a1v.y; sA[sOff1 + 2u] = a1v.z; sA[sOff1 + 3u] = a1v.w;
 
         uvec4 b0v = w4[gB0 + k8];
         uvec4 b1v = w4[gB1 + k8];
@@ -99,11 +88,11 @@ void main() {
 
     uint baseC = sg * 512u;
     uint outCol = colBlock + sgN * 32u + lane;
-    bool validCol = outCol < s.cols;
+    uint cols2 = s.cols >> 1;
 #ifdef FUSE_GELU
-    vec2 bs = validCol ? biasSmooth[outCol] : vec2(0.0);
+    vec2 bs = biasSmooth[outCol];
 #else
-    float b = validCol ? bias[outCol] : 0.0;
+    float b = bias[outCol];
 #endif
 
     coopMatStore(c00, sC, baseC,       32u, gl_CooperativeMatrixLayoutRowMajor);
@@ -111,7 +100,7 @@ void main() {
     subgroupMemoryBarrierShared();
 
     uint row0 = rowBlock + sgM * 32u;
-    uint n0 = (validCol && row0 < s.rows) ? min(16u, s.rows - row0) : 0u;
+    uint n0 = row0 < s.rows ? min(16u, s.rows - row0) : 0u;
     for (uint r = 0u; r < n0; ++r) {
 #ifdef FUSE_GELU
         float v = sC[baseC + r * 32u + lane] + bs.x;
@@ -119,10 +108,14 @@ void main() {
         float t = 1.0 / (1.0 + 0.3275911 * a);
         float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
         float e = 1.0 - p * exp(-a * a);
-        y[(row0 + r) * s.cols + outCol] = 0.5 * v * (1.0 + sign(v) * e) * bs.y;
+        float val = 0.5 * v * (1.0 + sign(v) * e) * bs.y;
 #else
-        y[(row0 + r) * s.cols + outCol] = sC[baseC + r * 32u + lane] + b;
+        float val = sC[baseC + r * 32u + lane] + b;
 #endif
+        float peer = subgroupShuffleXor(val, 1u);
+        if ((lane & 1u) == 0u) {
+            y2[(row0 + r) * cols2 + (outCol >> 1)] = packHalf2x16(vec2(val, peer));
+        }
     }
     subgroupMemoryBarrierShared();
 
@@ -131,7 +124,7 @@ void main() {
     subgroupMemoryBarrierShared();
 
     uint row1 = row0 + 16u;
-    uint n1 = (validCol && row1 < s.rows) ? min(16u, s.rows - row1) : 0u;
+    uint n1 = row1 < s.rows ? min(16u, s.rows - row1) : 0u;
     for (uint r = 0u; r < n1; ++r) {
 #ifdef FUSE_GELU
         float v = sC[baseC + r * 32u + lane] + bs.x;
@@ -139,9 +132,13 @@ void main() {
         float t = 1.0 / (1.0 + 0.3275911 * a);
         float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
         float e = 1.0 - p * exp(-a * a);
-        y[(row1 + r) * s.cols + outCol] = 0.5 * v * (1.0 + sign(v) * e) * bs.y;
+        float val = 0.5 * v * (1.0 + sign(v) * e) * bs.y;
 #else
-        y[(row1 + r) * s.cols + outCol] = sC[baseC + r * 32u + lane] + b;
+        float val = sC[baseC + r * 32u + lane] + b;
 #endif
+        float peer = subgroupShuffleXor(val, 1u);
+        if ((lane & 1u) == 0u) {
+            y2[(row1 + r) * cols2 + (outCol >> 1)] = packHalf2x16(vec2(val, peer));
+        }
     }
 }

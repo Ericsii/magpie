@@ -210,7 +210,7 @@ func (b *builder) uploadBytes(raw []uint8) *buffer {
 	return dst
 }
 
-func (b *builder) addEmbedding(e Embedding, state *buffer) {
+func (b *builder) addEmbedding(e Embedding, state *buffer, fp16 bool) {
 	if b.err != nil || len(e.Word) == 0 {
 		return
 	}
@@ -245,7 +245,11 @@ func (b *builder) addEmbedding(e Embedding, state *buffer) {
 			dst[i] = pos[i] + e.Type[i]
 		}
 	}
-	b.add(embedNorm(maxTokens, uint32(len(e.Word)/4)), b.m.ids, wordBuf, tblBuf, state)
+	if fp16 {
+		b.add(embedNormFP16(maxTokens, uint32(len(e.Word)/4)), b.m.ids, wordBuf, tblBuf, state)
+	} else {
+		b.add(embedNorm(maxTokens, uint32(len(e.Word)/4)), b.m.ids, wordBuf, tblBuf, state)
+	}
 }
 
 func (b *builder) vector(x []float32, n int) *buffer {
@@ -376,7 +380,7 @@ func packColumnsFP16(dst []float32, w Matrix, k, nPadded int) {
 	}
 }
 
-func (b *builder) projectFP16(x, out *buffer, w Matrix, k, n int) {
+func (b *builder) projectFP16(x, out *buffer, w Matrix, k, n int, f32Out bool) {
 	if b.err != nil {
 		return
 	}
@@ -390,7 +394,11 @@ func (b *builder) projectFP16(x, out *buffer, w Matrix, k, n int) {
 		return
 	}
 	packColumnsFP16(data, w, k, nPadded)
-	b.add(cooperativeFP16Linear(maxTokens, uint32(k), uint32(n)), x, weights, b.vector(w.Bias, n), out)
+	if f32Out {
+		b.add(cooperativeFP16Classifier(maxTokens, uint32(k), uint32(n)), x, weights, b.vector(w.Bias, n), out)
+	} else {
+		b.add(cooperativeFP16Linear(maxTokens, uint32(k), uint32(n)), x, weights, b.vector(w.Bias, n), out)
+	}
 }
 
 func (b *builder) projectFP16Gelu(x, out *buffer, w Matrix, smooth []float32, k, n int) {
@@ -415,6 +423,57 @@ func (b *builder) projectFP16Gelu(x, out *buffer, w Matrix, smooth []float32, k,
 		bs[2*j], bs[2*j+1] = w.Bias[j], smooth[j]
 	}
 	b.add(cooperativeFP16GeluLinear(maxTokens, uint32(k), uint32(n)), x, weights, bsBuf, out)
+}
+
+func (b *builder) projectGeneric(x, out *buffer, w Matrix, k, n int) {
+	if b.err != nil {
+		return
+	}
+	if len(w.Values) != k*n || len(w.Scale) != n || len(w.Zero) != n || len(w.Bias) != n {
+		b.err = fmt.Errorf("Vulkan: invalid %dx%d projection", k, n)
+		return
+	}
+	weights, data := b.weight(k * n)
+	if b.err != nil {
+		return
+	}
+	for c, zp := range w.Zero {
+		scale := w.Scale[c]
+		col := data[c*k:][:k]
+		for j, v := range w.Values[c*k:][:k] {
+			col[j] = float32(int32(v)-zp) * scale
+		}
+	}
+	b.add(genericTiledLinear(maxTokens, uint32(k), uint32(n)), x, weights, b.vector(w.Bias, n), out)
+}
+
+func (b *builder) projectGenericGelu(x, out *buffer, w Matrix, smooth []float32, k, n int) {
+	if b.err != nil {
+		return
+	}
+	if len(w.Values) != k*n || len(w.Scale) != n || len(w.Zero) != n || len(w.Bias) != n || len(smooth) != n {
+		b.err = fmt.Errorf("Vulkan: invalid %dx%d fused GELU projection", k, n)
+		return
+	}
+	weights, data := b.weight(k * n)
+	if b.err != nil {
+		return
+	}
+	for c, zp := range w.Zero {
+		scale := w.Scale[c]
+		col := data[c*k:][:k]
+		for j, v := range w.Values[c*k:][:k] {
+			col[j] = float32(int32(v)-zp) * scale
+		}
+	}
+	bsBuf, bs := b.weight(2 * n)
+	if b.err != nil {
+		return
+	}
+	for j := range n {
+		bs[2*j], bs[2*j+1] = w.Bias[j], smooth[j]
+	}
+	b.add(genericTiledGeluLinear(maxTokens, uint32(k), uint32(n)), x, weights, bsBuf, out)
 }
 
 func (b *builder) projectPacked(x, out *buffer, w Matrix, k, n int, tile MatrixTile) {
@@ -445,41 +504,38 @@ func (m *Model) build(w *Weights) error {
 	}
 	defer staging.close()
 	b.staging = staging
-	useFP16 := m.Cooperative.fitsFP16(hidden) && m.Cooperative.fitsFP16(intermediate)
-	if !useFP16 {
-		b.ranges = b.scratch(256)
-		words := maxTokens*intermediate + 1
-		if m.Cooperative.M != 0 {
-			// The smaller classifier still consumes the generic FP32 representation.
-			words = max(maxTokens*hidden+1, int(packedSize(maxTokens, intermediate, m.Cooperative.M)))
-		}
-		b.quantized = b.scratch(words)
-	}
+	useFP16 := m.Cooperative.fitsFP16(hidden) && m.Cooperative.fitsFP16(intermediate) && len(w.Embedding.Word) != 0
 	project := func(x, out *buffer, mat Matrix, k, n int) {
 		if useFP16 {
-			b.projectFP16(x, out, mat, k, n)
+			b.projectFP16(x, out, mat, k, n, false)
 		} else {
-			b.project(x, out, mat, k, n)
+			b.projectGeneric(x, out, mat, k, n)
 		}
+	}
+	stateWords := maxTokens * hidden
+	wideWords := maxTokens * intermediate
+	if useFP16 {
+		stateWords /= 2
+		wideWords /= 2
 	}
 	if len(w.Embedding.Word) == 0 {
 		m.input = b.alloc(maxTokens*hidden, transferSrc, mapped)
 	}
-	m.state = b.alloc(maxTokens*hidden, storageUsage|transferDst, deviceLocal)
+	m.state = b.alloc(stateWords, storageUsage|transferDst, deviceLocal)
 	m.output = b.alloc(maxTokens*classes, storageUsage, mapped)
-	b.addEmbedding(w.Embedding, m.state)
+	b.addEmbedding(w.Embedding, m.state, useFP16)
 	// Both residual paths need their input until normalization. The wider
 	// workspace holds QKV, then the up projection after attention has read V.
-	wide := b.scratch(maxTokens * intermediate)
-	ctx, projected := b.scratch(maxTokens*hidden), b.scratch(maxTokens*hidden)
+	wide := b.scratch(wideWords)
+	ctx, projected := b.scratch(stateWords), b.scratch(stateWords)
 	normOp := skipNorm(maxTokens)
-	if m.Cooperative.fitsAttention() {
-		normOp = skipNormSubgroup(maxTokens)
+	if useFP16 {
+		normOp = skipNormSubgroupFP16(maxTokens)
 	}
 	for j := range w.Layers {
 		l := &w.Layers[j]
 		project(m.state, wide, l.QKV, hidden, 3*hidden)
-		if m.Cooperative.fitsAttention() {
+		if useFP16 {
 			b.add(flashAttentionCoop(maxTokens), wide, ctx)
 		} else {
 			b.add(flashAttention(maxTokens), wide, ctx)
@@ -489,8 +545,7 @@ func (m *Model) build(w *Weights) error {
 		if useFP16 {
 			b.projectFP16Gelu(projected, wide, l.Up, l.Smooth, hidden, intermediate)
 		} else {
-			project(projected, wide, l.Up, hidden, intermediate)
-			b.add(gelu(maxTokens, intermediate), wide, b.vector(l.Smooth, intermediate))
+			b.projectGenericGelu(projected, wide, l.Up, l.Smooth, hidden, intermediate)
 		}
 		project(wide, m.state, l.Down, intermediate, hidden)
 		b.add(normOp, m.state, projected, b.vector(l.Gamma2, hidden), b.vector(l.Beta2, hidden))
@@ -498,7 +553,11 @@ func (m *Model) build(w *Weights) error {
 			return fmt.Errorf("Vulkan layer %d: %w", j, b.err)
 		}
 	}
-	project(m.state, m.output, w.Classifier, hidden, classes)
+	if useFP16 {
+		b.projectFP16(m.state, m.output, w.Classifier, hidden, classes, true)
+	} else {
+		b.projectGeneric(m.state, m.output, w.Classifier, hidden, classes)
+	}
 	b.flush()
 	return b.err
 }

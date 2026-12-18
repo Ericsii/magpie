@@ -1,0 +1,131 @@
+#version 450
+
+// ncnn-style Vulkan 1.0 64x64x16 GEMM with 8x4 register microkernel (128 threads, 32 outputs/thread),
+// 128-bit vec4 global loads, and transposed shared memory for 128-bit vec4 shared loads (LDS.128).
+// Works on core Vulkan 1.0 across NVIDIA, AMD, and Intel GPUs without cooperative matrix.
+layout(local_size_x = 16, local_size_y = 8) in;
+layout(push_constant) uniform Shape { uint rows, inner, cols; } s;
+layout(std430, binding = 0) readonly buffer Input { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Weights { vec4 w4[]; };
+#ifdef FUSE_GELU
+layout(std430, binding = 2) readonly buffer BiasSmooth { vec2 biasSmooth[]; };
+#else
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+#endif
+layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+
+// Stride 68 floats (17 vec4s) keeps 16-byte alignment and avoids shared-memory bank conflicts.
+shared float sA[16][68];
+shared float sB[16][68];
+
+#ifdef FUSE_GELU
+float applyGeluSmooth(float v, vec2 bs) {
+    v += bs.x;
+    float a = abs(v) * 0.70710678118654752;
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float p = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    float e = 1.0 - p * exp(-a * a);
+    return 0.5 * v * (1.0 + sign(v) * e) * bs.y;
+}
+#endif
+
+void main() {
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
+    uint tid = ty * 16u + tx;
+
+    uint loadR0 = tid >> 2;      // 0..31
+    uint loadR1 = loadR0 + 32u;  // 32..63
+    uint loadK4 = tid & 3u;      // 0..3 (each vec4 = 4 floats along K)
+    uint kOff = loadK4 * 4u;
+
+    uint rowBlock = gl_WorkGroupID.y * 64u;
+    uint colBlock = gl_WorkGroupID.x * 64u;
+    uint inner4 = s.inner >> 2;
+
+    bool validAR0 = (rowBlock + loadR0) < s.rows;
+    bool validAR1 = (rowBlock + loadR1) < s.rows;
+    bool validBR0 = (colBlock + loadR0) < s.cols;
+    bool validBR1 = (colBlock + loadR1) < s.cols;
+
+    uint gA0 = (rowBlock + loadR0) * inner4 + loadK4;
+    uint gA1 = (rowBlock + loadR1) * inner4 + loadK4;
+    uint gB0 = (colBlock + loadR0) * inner4 + loadK4;
+    uint gB1 = (colBlock + loadR1) * inner4 + loadK4;
+
+    vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+    vec4 c4 = vec4(0.0), c5 = vec4(0.0), c6 = vec4(0.0), c7 = vec4(0.0);
+
+    uint rA0 = ty * 4u;
+    uint rA1 = (ty + 8u) * 4u;
+    uint cB = tx * 4u;
+
+    for (uint base4 = 0u; base4 < inner4; base4 += 4u) {
+        vec4 av0 = validAR0 ? x4[gA0 + base4] : vec4(0.0);
+        vec4 av1 = validAR1 ? x4[gA1 + base4] : vec4(0.0);
+        sA[kOff + 0u][loadR0] = av0.x; sA[kOff + 1u][loadR0] = av0.y; sA[kOff + 2u][loadR0] = av0.z; sA[kOff + 3u][loadR0] = av0.w;
+        sA[kOff + 0u][loadR1] = av1.x; sA[kOff + 1u][loadR1] = av1.y; sA[kOff + 2u][loadR1] = av1.z; sA[kOff + 3u][loadR1] = av1.w;
+
+        vec4 bv0 = validBR0 ? w4[gB0 + base4] : vec4(0.0);
+        vec4 bv1 = validBR1 ? w4[gB1 + base4] : vec4(0.0);
+        sB[kOff + 0u][loadR0] = bv0.x; sB[kOff + 1u][loadR0] = bv0.y; sB[kOff + 2u][loadR0] = bv0.z; sB[kOff + 3u][loadR0] = bv0.w;
+        sB[kOff + 0u][loadR1] = bv1.x; sB[kOff + 1u][loadR1] = bv1.y; sB[kOff + 2u][loadR1] = bv1.z; sB[kOff + 3u][loadR1] = bv1.w;
+
+        barrier();
+
+        for (uint j = 0u; j < 16u; ++j) {
+            vec4 a0 = vec4(sA[j][rA0 + 0u], sA[j][rA0 + 1u], sA[j][rA0 + 2u], sA[j][rA0 + 3u]);
+            vec4 a1 = vec4(sA[j][rA1 + 0u], sA[j][rA1 + 1u], sA[j][rA1 + 2u], sA[j][rA1 + 3u]);
+            vec4 b  = vec4(sB[j][cB  + 0u], sB[j][cB  + 1u], sB[j][cB  + 2u], sB[j][cB  + 3u]);
+            c0 = fma(vec4(a0.x), b, c0);
+            c1 = fma(vec4(a0.y), b, c1);
+            c2 = fma(vec4(a0.z), b, c2);
+            c3 = fma(vec4(a0.w), b, c3);
+            c4 = fma(vec4(a1.x), b, c4);
+            c5 = fma(vec4(a1.y), b, c5);
+            c6 = fma(vec4(a1.z), b, c6);
+            c7 = fma(vec4(a1.w), b, c7);
+        }
+        barrier();
+    }
+
+    uint col0 = colBlock + cB;
+    uint outRows[8] = uint[8](
+        rowBlock + rA0 + 0u, rowBlock + rA0 + 1u, rowBlock + rA0 + 2u, rowBlock + rA0 + 3u,
+        rowBlock + rA1 + 0u, rowBlock + rA1 + 1u, rowBlock + rA1 + 2u, rowBlock + rA1 + 3u
+    );
+    vec4 res[8] = vec4[8](c0, c1, c2, c3, c4, c5, c6, c7);
+
+#ifdef FUSE_GELU
+    vec2 bs0 = (col0 + 0u) < s.cols ? biasSmooth[col0 + 0u] : vec2(0.0);
+    vec2 bs1 = (col0 + 1u) < s.cols ? biasSmooth[col0 + 1u] : vec2(0.0);
+    vec2 bs2 = (col0 + 2u) < s.cols ? biasSmooth[col0 + 2u] : vec2(0.0);
+    vec2 bs3 = (col0 + 3u) < s.cols ? biasSmooth[col0 + 3u] : vec2(0.0);
+    for (uint i = 0u; i < 8u; ++i) {
+        if (outRows[i] < s.rows) {
+            uint baseOut = outRows[i] * s.cols + col0;
+            if (col0 + 0u < s.cols) y[baseOut + 0u] = applyGeluSmooth(res[i].x, bs0);
+            if (col0 + 1u < s.cols) y[baseOut + 1u] = applyGeluSmooth(res[i].y, bs1);
+            if (col0 + 2u < s.cols) y[baseOut + 2u] = applyGeluSmooth(res[i].z, bs2);
+            if (col0 + 3u < s.cols) y[baseOut + 3u] = applyGeluSmooth(res[i].w, bs3);
+        }
+    }
+#else
+    vec4 b = vec4(
+        (col0 + 0u) < s.cols ? bias[col0 + 0u] : 0.0,
+        (col0 + 1u) < s.cols ? bias[col0 + 1u] : 0.0,
+        (col0 + 2u) < s.cols ? bias[col0 + 2u] : 0.0,
+        (col0 + 3u) < s.cols ? bias[col0 + 3u] : 0.0
+    );
+    for (uint i = 0u; i < 8u; ++i) {
+        if (outRows[i] < s.rows) {
+            vec4 v = res[i] + b;
+            uint baseOut = outRows[i] * s.cols + col0;
+            if (col0 + 0u < s.cols) y[baseOut + 0u] = v.x;
+            if (col0 + 1u < s.cols) y[baseOut + 1u] = v.y;
+            if (col0 + 2u < s.cols) y[baseOut + 2u] = v.z;
+            if (col0 + 3u < s.cols) y[baseOut + 3u] = v.w;
+        }
+    }
+#endif
+}

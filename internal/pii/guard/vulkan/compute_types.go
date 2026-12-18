@@ -190,3 +190,9 @@ type submitInfo struct {
 	signalCount   uint32
 	signals       uintptr
 }
+
+type fenceCreateInfo struct {
+	sType uint32
+	next  uintptr
+	flags uint32
+}

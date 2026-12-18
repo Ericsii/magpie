@@ -9,20 +9,17 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #pragma use_vulkan_memory_model
 
-// ncnn-style Cooperative-Matrix FlashAttention (sdpa_fa_cm) for QKV [tokens,3,12,32] -> ctx [tokens,12,32].
-// Two 32-lane subgroups (64 threads) per workgroup own Br=32 queries (16 per subgroup)
-// and share Bc=64 key/value tiles in shared memory using 16x16x16 FP16->FP32 Tensor Core ops.
-// Row statistics and running output live in shared memory (zero local array spills).
+// ncnn-style Cooperative-Matrix FlashAttention (sdpa_fa_cm) with full FP16 storage for QKV & ctx.
+// Reads packed FP16 QKV directly as 128-bit uvec4 (8 halfs/load, zero conversion for K/V),
+// runs 16x16x16 Tensor Core MMA with FP32 online softmax, and writes packed FP16 ctx.
 layout(local_size_x = 64) in;
 layout(push_constant) uniform Shape { uint rows; } s;
-layout(std430, binding = 0) readonly buffer Input { vec4 qkv4[]; };
-layout(std430, binding = 1) writeonly buffer Output { float ctx[]; };
+layout(std430, binding = 0) readonly buffer Input { uvec4 qkv4[]; };
+layout(std430, binding = 1) writeonly buffer Output { uint ctx2[]; };
 
 // Stride 20 uints = 40 float16_t = 80 bytes per 32-half row (bank-conflict-free for coopMatLoad).
 shared uint sKV[64 * 20];
-// P tile: 2 subgroups * 16 rows * 64 halfs (padded to 72 halfs = 36 uints stride).
 shared uint sP[2 * 16 * 36];
-// Scores [2][16][64] (also reused for PV [2][16][32]) and running Acc [2][16][32] in FP32.
 shared float sS[2 * 16 * 64];
 shared float sAcc[2 * 16 * 32];
 shared float sM[32];
@@ -37,23 +34,24 @@ void main() {
     uint qBlock = gl_WorkGroupID.x * 32u;
     uint qSgBase = qBlock + sg * 16u;
 
-    // 1152 floats = 288 vec4s per token; head h starts at h*8 vec4s.
-    uint hVec4 = h * 8u;
+    // 1152 halfs = 144 uvec4s per token; head h starts at h*4 uvec4s (32 halfs = 4 uvec4s).
+    uint hUvec4 = h * 4u;
     const float invSqrtDLog2E = 0.25503486600174365; // inversesqrt(32.0) * log2(e)
 
-    // Load Q[qBlock..qBlock+31, 0..31] (32 rows * 8 vec4 = 256 vec4s -> 4 vec4s/thread) into sKV.
-    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+    // Load and pre-scale Q[qBlock..qBlock+31, 0..31] (32 rows * 4 uvec4 = 128 uvec4s -> 2 uvec4s/thread).
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) {
         uint idx = tid + i * 64u;
-        uint r = idx >> 3;        // 0..31
-        uint c4 = idx & 7u;       // 0..7 (each vec4 = 4 floats = 2 uints)
+        uint r = idx >> 2;        // 0..31
+        uint c8 = idx & 3u;       // 0..3 (each uvec4 = 8 halfs = 4 uints)
         uint qi = qBlock + r;
-        vec4 qv = qi < s.rows ? qkv4[qi * 288u + hVec4 + c4] * invSqrtDLog2E : vec4(0.0);
-        uint dst = r * 20u + c4 * 2u;
-        sKV[dst + 0u] = packHalf2x16(qv.xy);
-        sKV[dst + 1u] = packHalf2x16(qv.zw);
+        uvec4 qv = qi < s.rows ? qkv4[qi * 144u + hUvec4 + c8] : uvec4(0u);
+        uint dst = r * 20u + c8 * 4u;
+        sKV[dst + 0u] = packHalf2x16(unpackHalf2x16(qv.x) * invSqrtDLog2E);
+        sKV[dst + 1u] = packHalf2x16(unpackHalf2x16(qv.y) * invSqrtDLog2E);
+        sKV[dst + 2u] = packHalf2x16(unpackHalf2x16(qv.z) * invSqrtDLog2E);
+        sKV[dst + 3u] = packHalf2x16(unpackHalf2x16(qv.w) * invSqrtDLog2E);
     }
 
-    // Initialize row stats and output accumulator.
     if (tid < 32u) {
         sM[tid] = -3.402823466e38;
         sL[tid] = 0.0;
@@ -64,7 +62,6 @@ void main() {
     }
     barrier();
 
-    // Load this subgroup's Q[16, 32] into 2 persistent FP16 coopmat A fragments.
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> q0, q1;
     coopMatLoad(q0, sKV, sg * 16u * 20u + 0u, 20u, gl_CooperativeMatrixLayoutRowMajor);
     coopMatLoad(q1, sKV, sg * 16u * 20u + 8u, 20u, gl_CooperativeMatrixLayoutRowMajor);
@@ -74,21 +71,23 @@ void main() {
     uint pBase = sg * 16u * 36u;
 
     for (uint base = 0u; base < s.rows; base += 64u) {
-        // Cooperatively load K[base..base+63, 0..31] (64 rows * 8 vec4 = 512 vec4s -> 8 vec4s/thread).
-        // K starts at offset 384 floats = 96 vec4s.
-        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        // Cooperatively load K[base..base+63, 0..31] directly as uvec4 (64 rows * 4 uvec4 = 256 -> 4 uvec4s/thread).
+        // K starts at offset 384 halfs = 48 uvec4s.
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             uint idx = tid + i * 64u;
-            uint r = idx >> 3;    // 0..63
-            uint c4 = idx & 7u;   // 0..7
+            uint r = idx >> 2;    // 0..63
+            uint c8 = idx & 3u;   // 0..3
             uint ki = base + r;
-            vec4 kv = ki < s.rows ? qkv4[ki * 288u + 96u + hVec4 + c4] : vec4(0.0);
-            uint dst = r * 20u + c4 * 2u;
-            sKV[dst + 0u] = packHalf2x16(kv.xy);
-            sKV[dst + 1u] = packHalf2x16(kv.zw);
+            uvec4 kv = ki < s.rows ? qkv4[ki * 144u + 48u + hUvec4 + c8] : uvec4(0u);
+            uint dst = r * 20u + c8 * 4u;
+            sKV[dst + 0u] = kv.x;
+            sKV[dst + 1u] = kv.y;
+            sKV[dst + 2u] = kv.z;
+            sKV[dst + 3u] = kv.w;
         }
         barrier();
 
-        // S = Q * K^T: [16, 32] * [32, 64] -> [16, 64] (4 column tiles of 16).
+        // S = Q * K^T: [16, 32] * [32, 64] -> [16, 64]
         [[unroll]] for (uint t = 0u; t < 4u; ++t) {
             coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> st;
             st = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -101,7 +100,6 @@ void main() {
         }
         subgroupMemoryBarrierShared();
 
-        // Online softmax over 64 keys (each lane handles lane and lane+32) for 16 rows.
         bool validK0 = (base + lane) < s.rows;
         bool validK1 = (base + lane + 32u) < s.rows;
         [[unroll]] for (uint r = 0u; r < 16u; ++r) {
@@ -122,7 +120,6 @@ void main() {
                 sL[statIdx] = oldL * alpha + lTile;
                 sAlpha[statIdx] = alpha;
             }
-            // Pack adjacent pairs into sP as uint (2 halfs per uint).
             float p0Peer = subgroupShuffleXor(p0, 1u);
             float p1Peer = subgroupShuffleXor(p1, 1u);
             if ((lane & 1u) == 0u) {
@@ -133,17 +130,19 @@ void main() {
         }
         barrier();
 
-        // Cooperatively load V[base..base+63, 0..31] into sKV (reusing sKV).
-        // V starts at offset 768 floats = 192 vec4s.
-        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        // Cooperatively load V[base..base+63, 0..31] directly as uvec4 (reusing sKV).
+        // V starts at offset 768 halfs = 96 uvec4s.
+        [[unroll]] for (uint i = 0u; i < 4u; ++i) {
             uint idx = tid + i * 64u;
-            uint r = idx >> 3;
-            uint c4 = idx & 7u;
+            uint r = idx >> 2;
+            uint c8 = idx & 3u;
             uint ki = base + r;
-            vec4 vv = ki < s.rows ? qkv4[ki * 288u + 192u + hVec4 + c4] : vec4(0.0);
-            uint dst = r * 20u + c4 * 2u;
-            sKV[dst + 0u] = packHalf2x16(vv.xy);
-            sKV[dst + 1u] = packHalf2x16(vv.zw);
+            uvec4 vv = ki < s.rows ? qkv4[ki * 144u + 96u + hUvec4 + c8] : uvec4(0u);
+            uint dst = r * 20u + c8 * 4u;
+            sKV[dst + 0u] = vv.x;
+            sKV[dst + 1u] = vv.y;
+            sKV[dst + 2u] = vv.z;
+            sKV[dst + 3u] = vv.w;
         }
         barrier();
 
@@ -172,12 +171,16 @@ void main() {
         barrier();
     }
 
-    // Normalize by sL and write output [rows, 384].
+    // Normalize by sL and write packed FP16 output [rows, 192 uint].
     [[unroll]] for (uint r = 0u; r < 16u; ++r) {
         uint qi = qSgBase + r;
         if (qi < s.rows) {
             float invL = 1.0 / sL[sg * 16u + r];
-            ctx[qi * 384u + h * 32u + lane] = sAcc[accBase + r * 32u + lane] * invL;
+            float val = sAcc[accBase + r * 32u + lane] * invL;
+            float peer = subgroupShuffleXor(val, 1u);
+            if ((lane & 1u) == 0u) {
+                ctx2[qi * 192u + h * 16u + (lane >> 1)] = packHalf2x16(vec2(val, peer));
+            }
         }
     }
 }

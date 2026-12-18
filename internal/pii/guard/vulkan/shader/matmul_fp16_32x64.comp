@@ -5,17 +5,21 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #pragma use_vulkan_memory_model
 
-// Shared-memory tiled 32x64x32 cooperative-matrix GEMM for narrower projections (N<=384).
-// Four 32-lane subgroups (2x2) each compute a 16x32 subtile, doubling workgroup count
-// (96 workgroups at 512x384 instead of 48) so all SMs stay busy on wide discrete GPUs.
+// Shared-memory tiled 32x64x32 cooperative-matrix GEMM reading packed FP16 activations directly.
+// Outputs packed FP16 by default (encoder Out/Down), or FP32 when OUTPUT_FP32=1 (Classifier).
 layout(local_size_x = 128) in;
 layout(push_constant) uniform Shape { uint rows, inner, cols; } s;
-layout(std430, binding = 0) readonly buffer Input { vec4 x4[]; };
+layout(std430, binding = 0) readonly buffer Input { uvec4 x4[]; };
 layout(std430, binding = 1) readonly buffer Weights { uvec4 w4[]; };
 layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+#ifdef OUTPUT_FP32
 layout(std430, binding = 3) writeonly buffer Output { float y[]; };
+#else
+layout(std430, binding = 3) writeonly buffer Output { uint y2[]; };
+#endif
 
 shared uint sA[32 * 20];
 shared uint sB[64 * 20];
@@ -31,7 +35,6 @@ void main() {
     uint rowBlock = gl_WorkGroupID.y * 32u;
     uint colBlock = gl_WorkGroupID.x * 64u;
     uint inner8 = s.inner >> 3;
-    uint inner4 = s.inner >> 2;
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0, c1;
     c0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
@@ -44,18 +47,13 @@ void main() {
     uint sOff1 = loadR1 * 20u + loadK8 * 4u;
 
     bool validR0 = (rowBlock + loadR0) < s.rows;
-    uint gA0 = (rowBlock + loadR0) * inner4 + loadK8 * 2u;
+    uint gA0 = (rowBlock + loadR0) * inner8 + loadK8;
     uint gB0 = (colBlock + loadR0) * inner8 + loadK8;
     uint gB1 = (colBlock + loadR1) * inner8 + loadK8;
 
     for (uint k8 = 0u; k8 < inner8; k8 += 4u) {
-        uint k4 = k8 << 1;
-        vec4 a0Lo = validR0 ? x4[gA0 + k4 + 0u] : vec4(0.0);
-        vec4 a0Hi = validR0 ? x4[gA0 + k4 + 1u] : vec4(0.0);
-        sA[sOff0 + 0u] = packHalf2x16(a0Lo.xy);
-        sA[sOff0 + 1u] = packHalf2x16(a0Lo.zw);
-        sA[sOff0 + 2u] = packHalf2x16(a0Hi.xy);
-        sA[sOff0 + 3u] = packHalf2x16(a0Hi.zw);
+        uvec4 a0v = validR0 ? x4[gA0 + k8] : uvec4(0u);
+        sA[sOff0 + 0u] = a0v.x; sA[sOff0 + 1u] = a0v.y; sA[sOff0 + 2u] = a0v.z; sA[sOff0 + 3u] = a0v.w;
 
         uvec4 b0v = w4[gB0 + k8];
         uvec4 b1v = w4[gB1 + k8];
@@ -88,8 +86,20 @@ void main() {
     subgroupMemoryBarrierShared();
 
     uint row0 = rowBlock + sgM * 16u;
+#ifdef OUTPUT_FP32
     uint n0 = (validCol && row0 < s.rows) ? min(16u, s.rows - row0) : 0u;
     for (uint r = 0u; r < n0; ++r) {
         y[(row0 + r) * s.cols + outCol] = sC[baseC + r * 32u + lane] + b;
     }
+#else
+    uint cols2 = s.cols >> 1;
+    uint n0 = row0 < s.rows ? min(16u, s.rows - row0) : 0u;
+    for (uint r = 0u; r < n0; ++r) {
+        float val = sC[baseC + r * 32u + lane] + b;
+        float peer = subgroupShuffleXor(val, 1u);
+        if ((lane & 1u) == 0u) {
+            y2[(row0 + r) * cols2 + (outCol >> 1)] = packHalf2x16(vec2(val, peer));
+        }
+    }
+#endif
 }

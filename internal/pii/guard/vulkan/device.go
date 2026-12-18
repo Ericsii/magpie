@@ -38,6 +38,7 @@ type deviceDispatch struct {
 	vkCmdBindPipeline, vkCmdBindDescriptorSets, vkCmdDispatch, vkCmdPipelineBarrier uintptr
 	vkCmdPushConstants, vkCmdCopyBuffer                                             uintptr
 	vkQueueSubmit, vkQueueWaitIdle                                                  uintptr
+	vkCreateFence, vkDestroyFence, vkWaitForFences, vkResetFences                   uintptr
 }
 
 func (i *instance) createDevice(pd physicalDevice, family uint32, tile MatrixTile) (*device, error) {
@@ -105,6 +106,10 @@ func (d *device) bind(proc uintptr) error {
 		{"vkCmdPipelineBarrier", &d.vkCmdPipelineBarrier},
 		{"vkQueueSubmit", &d.vkQueueSubmit},
 		{"vkQueueWaitIdle", &d.vkQueueWaitIdle},
+		{"vkCreateFence", &d.vkCreateFence},
+		{"vkDestroyFence", &d.vkDestroyFence},
+		{"vkWaitForFences", &d.vkWaitForFences},
+		{"vkResetFences", &d.vkResetFences},
 	} {
 		*cmd.addr = getDeviceProcAddr(proc, d.handle, cmd.name)
 		if *cmd.addr == 0 {

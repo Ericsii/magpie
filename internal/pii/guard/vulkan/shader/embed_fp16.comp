@@ -1,0 +1,58 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// Subgroup-accelerated token embedding lookup + LayerNorm writing packed FP16 directly to state [rows, 192 uint].
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer TokenIDs { uint ids[]; };
+layout(std430, binding = 1) readonly buffer Word { uint wordPacked[]; };
+layout(std430, binding = 2) readonly buffer Tables { float tbl[]; };
+layout(std430, binding = 3) writeonly buffer Output { uint state2[]; };
+shared float sgSums[4];
+
+float reduceSum(float value) {
+    float s = subgroupAdd(value);
+    if (gl_SubgroupInvocationID == 0u) {
+        sgSums[gl_SubgroupID] = s;
+    }
+    barrier();
+    float total = sgSums[0] + sgSums[1] + sgSums[2] + sgSums[3];
+    barrier();
+    return total;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    uint id = ids[t];
+    uint wordBase = id * 96u;
+    uint posBase = 1536u + t * 384u;
+
+    vec3 v;
+    for (uint j = 0u; j < 3u; ++j) {
+        uint c = lane + j * 128u;
+        uint packed = wordPacked[wordBase + (c >> 2u)];
+        float w = float((packed >> ((c & 3u) * 8u)) & 0xffu);
+        v[j] = (w - tbl[384u + c]) * tbl[c] + tbl[posBase + c];
+    }
+
+    if (lane == 0u) sgSums[0] = v.x;
+    barrier();
+    float offset = sgSums[0];
+    barrier();
+
+    v -= offset;
+    v -= reduceSum(v.x + v.y + v.z) / 384.0;
+    float variance = reduceSum(dot(v, v)) / 384.0;
+    v *= inversesqrt(variance + 1e-12);
+
+    uint outBase2 = t * 192u;
+    for (uint j = 0u; j < 3u; ++j) {
+        uint c = lane + j * 128u;
+        float val = v[j] * tbl[768u + c] + tbl[1152u + c];
+        float peer = subgroupShuffleXor(val, 1u);
+        if ((lane & 1u) == 0u) {
+            state2[outBase2 + (c >> 1u)] = packHalf2x16(vec2(val, peer));
+        }
+    }
+}

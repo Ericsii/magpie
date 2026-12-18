@@ -14,6 +14,7 @@ import (
 type command struct {
 	device *device
 	pool   uintptr
+	fence  uintptr
 	handle commandHandle
 }
 
@@ -66,6 +67,11 @@ func (d *device) record(encode func(commandHandle)) (*command, error) {
 	c := &command{device: d}
 	ci := commandPoolCreateInfo{sType: 39, family: d.family}
 	if err := d.create(d.vkCreateCommandPool, "vkCreateCommandPool", unsafe.Pointer(&ci), &c.pool); err != nil {
+		return nil, err
+	}
+	fi := fenceCreateInfo{sType: 8}
+	if err := d.create(d.vkCreateFence, "vkCreateFence", unsafe.Pointer(&fi), &c.fence); err != nil {
+		c.close()
 		return nil, err
 	}
 	if err := c.record(encode); err != nil {
@@ -132,13 +138,18 @@ func (c *command) run() error {
 	var pins runtime.Pinner
 	defer pins.Unpin()
 	handle := c.handle
+	fence := c.fence
 	pins.Pin(&handle)
+	pins.Pin(&fence)
 	info := submitInfo{sType: 4, count: 1, commands: &handle}
-	if r := queueSubmit(d.vkQueueSubmit, d.queue, &info); r != 0 {
+	if r := queueSubmit(d.vkQueueSubmit, d.queue, &info, fence); r != 0 {
 		return resultError("vkQueueSubmit", r)
 	}
-	if r := queueWaitIdle(d.vkQueueWaitIdle, d.queue); r != 0 {
-		return resultError("vkQueueWaitIdle", r)
+	if r := waitFence(d.vkWaitForFences, d.handle, &fence); r != 0 {
+		return resultError("vkWaitForFences", r)
+	}
+	if r := resetFence(d.vkResetFences, d.handle, &fence); r != 0 {
+		return resultError("vkResetFences", r)
 	}
 	return nil
 }
@@ -147,6 +158,7 @@ func (c *command) close() {
 	d := c.device
 	d.queueMu.Lock()
 	defer d.queueMu.Unlock()
+	d.destroy(d.vkDestroyFence, c.fence)
 	d.destroy(d.vkDestroyCommandPool, c.pool)
-	c.pool, c.handle = 0, 0
+	c.pool, c.fence, c.handle = 0, 0, 0
 }

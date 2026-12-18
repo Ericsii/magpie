@@ -1,93 +1,111 @@
 #version 450
 
-// Fused FlashAttention for packed QKV [tokens,3,12,32] -> ctx [tokens,12,32].
-// Eight queries share each 32-key/value tile in shared memory with online
-// softmax in FP32, avoiding the [heads,tokens,tokens] score buffer entirely.
-layout(local_size_x = 32, local_size_y = 8) in;
+// ncnn-style Vulkan 1.0 4-queries-per-thread register-tiled FlashAttention for QKV [tokens,3,12,32] -> ctx [tokens,12,32].
+// Four rows of 32 lanes (128 threads) cover Br=16 queries (4 queries per thread) and share Bc=32 K/V tiles.
+// Reducing all 4 queries together as a vec4 cuts reduction barriers 4x and reuses every K/V load 4x.
+layout(local_size_x = 32, local_size_y = 4) in;
 layout(push_constant) uniform Shape { uint rows; } s;
 layout(std430, binding = 0) readonly buffer Input { float qkv[]; };
 layout(std430, binding = 1) writeonly buffer Output { float ctx[]; };
 
-shared float sQ[8][33];
+shared float sQ[16][33];
 shared float sK[32][33];
 shared float sV[32][33];
-shared float sP[8][33];
-shared float sRed[8][32];
+shared float sP[16][33];
+shared vec4 sRed[4][32];
 
 void main() {
     uint c = gl_LocalInvocationID.x;
     uint y = gl_LocalInvocationID.y;
     uint h = gl_WorkGroupID.y;
-    uint q = gl_WorkGroupID.x * 8 + y;
+    uint qBlock = gl_WorkGroupID.x * 16u;
+    uint r0 = y * 4u;
+    uint q0 = qBlock + r0;
 
-    // Pre-scale Q by 1/sqrt(32) once.
-    const float invSqrtD = 0.17677669529663689;
-    sQ[y][c] = q < s.rows ? qkv[q * 1152 + h * 32 + c] * invSqrtD : 0.0;
+    const float invSqrtDLog2E = 0.25503486600174365; // inversesqrt(32.0) * log2(e)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint qi = q0 + i;
+        sQ[r0 + i][c] = qi < s.rows ? qkv[qi * 1152u + h * 32u + c] * invSqrtDLog2E : 0.0;
+    }
 
-    float m = -3.402823466e38;
-    float l = 0.0;
-    float acc = 0.0;
+    vec4 m = vec4(-3.402823466e38);
+    vec4 l = vec4(0.0);
+    vec4 acc = vec4(0.0);
 
-    for (uint base = 0; base < s.rows; base += 32) {
-        for (uint j = y; j < 32; j += 8) {
+    for (uint base = 0u; base < s.rows; base += 32u) {
+        for (uint j = y; j < 32u; j += 4u) {
             uint kIdx = base + j;
             bool valid = kIdx < s.rows;
-            uint off = kIdx * 1152 + h * 32 + c;
-            sK[j][c] = valid ? qkv[off + 384] : 0.0;
-            sV[j][c] = valid ? qkv[off + 768] : 0.0;
+            uint off = kIdx * 1152u + h * 32u + c;
+            sK[j][c] = valid ? qkv[off + 384u] : 0.0;
+            sV[j][c] = valid ? qkv[off + 768u] : 0.0;
         }
         barrier();
 
-        bool validKey = q < s.rows && base + c < s.rows;
-        float score = -3.402823466e38;
-        if (validKey) {
-            float dotQK = 0.0;
-            for (uint d = 0; d < 32; ++d) {
-                dotQK = fma(sQ[y][d], sK[c][d], dotQK);
+        bool validK = base + c < s.rows;
+        vec4 sc = vec4(0.0);
+        if (validK) {
+            for (uint d = 0u; d < 32u; ++d) {
+                float kv = sK[c][d];
+                vec4 qv = vec4(sQ[r0 + 0u][d], sQ[r0 + 1u][d], sQ[r0 + 2u][d], sQ[r0 + 3u][d]);
+                sc = fma(qv, vec4(kv), sc);
             }
-            score = dotQK;
+        } else {
+            sc = vec4(-3.402823466e38);
         }
 
-        sRed[y][c] = score;
+        sRed[y][c] = sc;
         barrier();
-        if (c < 16) sRed[y][c] = max(sRed[y][c], sRed[y][c + 16]);
+        if (c < 16u) sRed[y][c] = max(sRed[y][c], sRed[y][c + 16u]);
         barrier();
-        if (c < 8)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 8]);
+        if (c < 8u)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 8u]);
         barrier();
-        if (c < 4)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 4]);
+        if (c < 4u)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 4u]);
         barrier();
-        if (c < 2)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 2]);
+        if (c < 2u)  sRed[y][c] = max(sRed[y][c], sRed[y][c + 2u]);
         barrier();
-        if (c == 0) sRed[y][0] = max(sRed[y][0], sRed[y][1]);
+        if (c == 0u) sRed[y][0] = max(sRed[y][0], sRed[y][1]);
         barrier();
 
-        float mNew = max(m, sRed[y][0]);
-        float alpha = l > 0.0 ? exp(m - mNew) : 0.0;
-        float p = validKey ? exp(score - mNew) : 0.0;
-        sP[y][c] = p;
+        vec4 mNew = max(m, sRed[y][0]);
+        vec4 alpha = vec4(
+            l.x > 0.0 ? exp2(m.x - mNew.x) : 0.0,
+            l.y > 0.0 ? exp2(m.y - mNew.y) : 0.0,
+            l.z > 0.0 ? exp2(m.z - mNew.z) : 0.0,
+            l.w > 0.0 ? exp2(m.w - mNew.w) : 0.0
+        );
+        vec4 p = validK ? exp2(sc - mNew) : vec4(0.0);
+        sP[r0 + 0u][c] = p.x;
+        sP[r0 + 1u][c] = p.y;
+        sP[r0 + 2u][c] = p.z;
+        sP[r0 + 3u][c] = p.w;
         sRed[y][c] = p;
         barrier();
-        if (c < 16) sRed[y][c] += sRed[y][c + 16];
+        if (c < 16u) sRed[y][c] += sRed[y][c + 16u];
         barrier();
-        if (c < 8)  sRed[y][c] += sRed[y][c + 8];
+        if (c < 8u)  sRed[y][c] += sRed[y][c + 8u];
         barrier();
-        if (c < 4)  sRed[y][c] += sRed[y][c + 4];
+        if (c < 4u)  sRed[y][c] += sRed[y][c + 4u];
         barrier();
-        if (c < 2)  sRed[y][c] += sRed[y][c + 2];
+        if (c < 2u)  sRed[y][c] += sRed[y][c + 2u];
         barrier();
-        if (c == 0) sRed[y][0] += sRed[y][1];
+        if (c == 0u) sRed[y][0] += sRed[y][1];
         barrier();
 
         acc *= alpha;
-        for (uint j = 0; j < 32; ++j) {
-            acc = fma(sP[y][j], sV[j][c], acc);
+        for (uint j = 0u; j < 32u; ++j) {
+            float vv = sV[j][c];
+            vec4 pv = vec4(sP[r0 + 0u][j], sP[r0 + 1u][j], sP[r0 + 2u][j], sP[r0 + 3u][j]);
+            acc = fma(pv, vec4(vv), acc);
         }
         m = mNew;
         l = l * alpha + sRed[y][0];
         barrier();
     }
 
-    if (q < s.rows) {
-        ctx[q * 384 + h * 32 + c] = acc / l;
-    }
+    vec4 outVal = acc / l;
+    if (q0 + 0u < s.rows) ctx[(q0 + 0u) * 384u + h * 32u + c] = outVal.x;
+    if (q0 + 1u < s.rows) ctx[(q0 + 1u) * 384u + h * 32u + c] = outVal.y;
+    if (q0 + 2u < s.rows) ctx[(q0 + 2u) * 384u + h * 32u + c] = outVal.z;
+    if (q0 + 3u < s.rows) ctx[(q0 + 3u) * 384u + h * 32u + c] = outVal.w;
 }
